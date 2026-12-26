@@ -84,7 +84,8 @@ class MainActivity : ComponentActivity() {
                         onCaptionFontSizeChange = viewModel::updateCaptionFontSize,
                         onGeminiModelChange = viewModel::updateGeminiModel,
                         onGeminiBaseUrlChange = viewModel::updateGeminiBaseUrl,
-                        onCaptionChunkSecondsChange = viewModel::updateCaptionChunkSeconds
+                        onCaptionChunkSecondsChange = viewModel::updateCaptionChunkSeconds,
+                        onSaveLiveCaptionSettings = viewModel::saveLiveCaptionSettings
                     )
                 }
             }
@@ -114,6 +115,7 @@ fun MainScreen(
     onGeminiModelChange: (String) -> Unit,
     onGeminiBaseUrlChange: (String) -> Unit,
     onCaptionChunkSecondsChange: (Float) -> Unit,
+    onSaveLiveCaptionSettings: (String, String, String, Float) -> Unit,
 ) {
     val scrollState = rememberScrollState()
     LaunchedEffect(openCaptionSettings) {
@@ -195,7 +197,8 @@ fun MainScreen(
                 onFontSizeChange = onCaptionFontSizeChange,
                 onModelChange = onGeminiModelChange,
                 onBaseUrlChange = onGeminiBaseUrlChange,
-                onChunkSecondsChange = onCaptionChunkSecondsChange
+                onChunkSecondsChange = onCaptionChunkSecondsChange,
+                onSaveSettings = onSaveLiveCaptionSettings
             )
         }
     }
