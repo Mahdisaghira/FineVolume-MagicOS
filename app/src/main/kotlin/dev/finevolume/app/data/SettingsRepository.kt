@@ -3,6 +3,7 @@ package dev.finevolume.app.data
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -41,11 +42,9 @@ class SettingsRepository @Inject constructor(
             mediaIncrement = prefs[MEDIA_INC] ?: 1,
             longPressRepeatIntervalMs = prefs[LONG_PRESS_INTERVAL] ?: 60,
             hapticLevel = prefs[HAPTIC_LVL] ?: 1,
-            accelerationMode = try {
+            accelerationMode = runCatching {
                 AccelerationMode.valueOf(prefs[ACCEL_MODE] ?: "EXPONENTIAL")
-            } catch (_: Exception) {
-                AccelerationMode.EXPONENTIAL
-            },
+            }.getOrDefault(AccelerationMode.EXPONENTIAL),
             isEnabled = prefs[IS_ENABLED] ?: true,
             geminiApiKey = prefs[GEMINI_API_KEY] ?: "",
             captionOutputMode = runCatching {
@@ -57,9 +56,10 @@ class SettingsRepository @Inject constructor(
             captionFontSize = runCatching {
                 CaptionFontSize.valueOf(prefs[CAPTION_FONT_SIZE] ?: "MEDIUM")
             }.getOrDefault(CaptionFontSize.MEDIUM),
-            geminiModel = prefs[GEMINI_MODEL]?.takeIf { it.isNotBlank() } ?: "gemini-2.5-flash",
-            geminiBaseUrl = prefs[GEMINI_BASE_URL]?.takeIf { it.isNotBlank() } ?: "https://generativelanguage.googleapis.com",
-            captionChunkSeconds = (prefs[CAPTION_CHUNK_SEC] ?: 3.0f).coerceIn(2.5f, 5.0f)
+            geminiModel = prefs[GEMINI_MODEL]?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_MODEL,
+            geminiBaseUrl = prefs[GEMINI_BASE_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_BASE_URL,
+            captionChunkSeconds = (prefs[CAPTION_CHUNK_SEC] ?: 2.0f).coerceIn(1.5f, 4.0f),
+            isLoaded = true
         )
         cachedSettings = s
         s
@@ -71,6 +71,10 @@ class SettingsRepository @Inject constructor(
                 settings.collect { cachedSettings = it }
             } catch (_: Exception) {}
         }
+    }
+
+    suspend fun getLatestSettings(): AppSettings {
+        return settings.first()
     }
 
     suspend fun updateIsEnabled(enabled: Boolean) {
@@ -104,12 +108,30 @@ class SettingsRepository @Inject constructor(
         dataStore.edit { it[CAPTION_FONT_SIZE] = size.name }
     }
     suspend fun updateGeminiModel(model: String) {
-        dataStore.edit { it[GEMINI_MODEL] = model.trim().ifEmpty { "gemini-2.5-flash" } }
+        dataStore.edit { it[GEMINI_MODEL] = model.trim() }
     }
     suspend fun updateGeminiBaseUrl(url: String) {
-        dataStore.edit { it[GEMINI_BASE_URL] = url.trim().ifEmpty { "https://generativelanguage.googleapis.com" } }
+        dataStore.edit { it[GEMINI_BASE_URL] = url.trim() }
     }
     suspend fun updateCaptionChunkSeconds(seconds: Float) {
-        dataStore.edit { it[CAPTION_CHUNK_SEC] = seconds.coerceIn(2.5f, 5.0f) }
+        dataStore.edit { it[CAPTION_CHUNK_SEC] = seconds.coerceIn(1.5f, 4.0f) }
+    }
+    suspend fun saveLiveCaptionSettings(
+        apiKey: String,
+        baseUrl: String,
+        model: String,
+        chunkSeconds: Float
+    ) {
+        dataStore.edit { prefs ->
+            prefs[GEMINI_API_KEY] = apiKey.trim()
+            prefs[GEMINI_BASE_URL] = baseUrl.trim().ifEmpty { DEFAULT_GEMINI_BASE_URL }
+            prefs[GEMINI_MODEL] = model.trim().ifEmpty { DEFAULT_GEMINI_MODEL }
+            prefs[CAPTION_CHUNK_SEC] = chunkSeconds.coerceIn(1.5f, 4.0f)
+        }
+    }
+
+    companion object {
+        const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+        const val DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
     }
 }
