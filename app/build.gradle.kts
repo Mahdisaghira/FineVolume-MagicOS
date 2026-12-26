@@ -65,6 +65,9 @@ dependencies {
     // DataStore (Preferences)
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
+    // Networking (HTTP/2 persistent connection pool for Live Caption)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     // Shizuku
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
