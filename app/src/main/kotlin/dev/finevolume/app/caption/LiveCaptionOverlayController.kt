@@ -236,7 +236,10 @@ private fun LiveCaptionFloatingCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(7.dp)
@@ -254,7 +257,7 @@ private fun LiveCaptionFloatingCard(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = if (status == CaptionStatus.ERROR) Color(0xFFFF453A) else textMuted,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
