@@ -101,4 +101,10 @@ class MainViewModel @Inject constructor(
     fun updateCaptionChunkSeconds(seconds: Float) {
         viewModelScope.launch { settingsRepository.updateCaptionChunkSeconds(seconds) }
     }
+
+    fun saveLiveCaptionSettings(apiKey: String, baseUrl: String, model: String, chunkSeconds: Float) {
+        viewModelScope.launch {
+            settingsRepository.saveLiveCaptionSettings(apiKey, baseUrl, model, chunkSeconds)
+        }
+    }
 }
