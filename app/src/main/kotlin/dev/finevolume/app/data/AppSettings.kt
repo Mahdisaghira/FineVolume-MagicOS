@@ -4,6 +4,18 @@ enum class AccelerationMode {
     LINEAR, EXPONENTIAL, ADAPTIVE
 }
 
+enum class CaptionOutputMode {
+    ORIGINAL, PERSIAN, ENGLISH
+}
+
+enum class CaptionAudioSource {
+    INTERNAL_MEDIA, MICROPHONE
+}
+
+enum class CaptionFontSize(val spValue: Int) {
+    SMALL(13), MEDIUM(16), LARGE(20)
+}
+
 data class AppSettings(
     val mediaResolution: Int = 120,
     val mediaIncrement: Int = 1,
@@ -12,5 +24,12 @@ data class AppSettings(
     val hapticLevel: Int = 1,
     val accelerationMode: AccelerationMode = AccelerationMode.EXPONENTIAL,
     val shizukuEnabled: Boolean = true,
-    val isEnabled: Boolean = true
+    val isEnabled: Boolean = true,
+    val geminiApiKey: String = "",
+    val captionOutputMode: CaptionOutputMode = CaptionOutputMode.PERSIAN,
+    val captionAudioSource: CaptionAudioSource = CaptionAudioSource.INTERNAL_MEDIA,
+    val captionFontSize: CaptionFontSize = CaptionFontSize.MEDIUM,
+    val geminiModel: String = "gemini-2.5-flash",
+    val geminiBaseUrl: String = "https://generativelanguage.googleapis.com",
+    val captionChunkSeconds: Float = 3.0f
 )
