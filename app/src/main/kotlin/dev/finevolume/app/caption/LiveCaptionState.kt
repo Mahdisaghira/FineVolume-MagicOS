@@ -13,6 +13,18 @@ enum class CaptionStatus {
     IDLE, LISTENING, TRANSLATING, ERROR
 }
 
+data class CaptionFeed(
+    val committedLines: List<String> = emptyList(),
+    val streamingLine: String = ""
+) {
+    val visibleLines: List<String>
+        get() = if (streamingLine.isNotEmpty()) {
+            (committedLines + streamingLine).takeLast(3)
+        } else {
+            committedLines.takeLast(3)
+        }
+}
+
 object LiveCaptionState {
     const val EXTRA_OPEN_CAPTION_SETTINGS = "open_caption_settings"
 
@@ -21,6 +33,9 @@ object LiveCaptionState {
 
     private val _status = MutableStateFlow(CaptionStatus.IDLE)
     val status: StateFlow<CaptionStatus> = _status.asStateFlow()
+
+    private val _feed = MutableStateFlow(CaptionFeed())
+    val feed: StateFlow<CaptionFeed> = _feed.asStateFlow()
 
     private val _lines = MutableStateFlow<List<String>>(emptyList())
     val lines: StateFlow<List<String>> = _lines.asStateFlow()
@@ -49,17 +64,45 @@ object LiveCaptionState {
         }
     }
 
-    fun appendLine(line: String) {
-        val trimmed = line.trim()
+    fun updateStreamingLine(partialText: String) {
+        val trimmed = partialText.trim()
         if (trimmed.isEmpty()) return
-        val current = _lines.value
-        val updated = (current + trimmed).takeLast(3)
-        _lines.value = updated
+        val current = _feed.value
+        if (current.streamingLine == trimmed) return
+        _feed.value = current.copy(streamingLine = trimmed)
         _errorMessage.value = null
         _lastSpeechTimestampMs.value = System.currentTimeMillis()
     }
 
+    fun commitStreamingLine(finalText: String) {
+        val trimmed = finalText.trim()
+        val current = _feed.value
+        if (trimmed.isEmpty()) {
+            if (current.streamingLine.isNotEmpty()) {
+                _feed.value = current.copy(streamingLine = "")
+            }
+            return
+        }
+        val updatedLines = (current.committedLines + trimmed).takeLast(3)
+        _feed.value = CaptionFeed(committedLines = updatedLines, streamingLine = "")
+        _lines.value = updatedLines
+        _errorMessage.value = null
+        _lastSpeechTimestampMs.value = System.currentTimeMillis()
+    }
+
+    fun clearStreamingLine() {
+        val current = _feed.value
+        if (current.streamingLine.isNotEmpty()) {
+            _feed.value = current.copy(streamingLine = "")
+        }
+    }
+
+    fun appendLine(line: String) {
+        commitStreamingLine(line)
+    }
+
     fun setError(message: String) {
+        clearStreamingLine()
         _errorMessage.value = message
         _status.value = CaptionStatus.ERROR
         _lastSpeechTimestampMs.value = System.currentTimeMillis()
@@ -68,6 +111,7 @@ object LiveCaptionState {
     fun reset() {
         _isRunning.value = false
         _status.value = CaptionStatus.IDLE
+        _feed.value = CaptionFeed()
         _lines.value = emptyList()
         _errorMessage.value = null
         _lastSpeechTimestampMs.value = 0L
