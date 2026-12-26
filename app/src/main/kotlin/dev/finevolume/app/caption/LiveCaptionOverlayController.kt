@@ -46,6 +46,7 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import dev.finevolume.app.data.CaptionOutputMode
 import dev.finevolume.app.data.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -175,7 +176,7 @@ private fun LiveCaptionFloatingCard(
     onDrag: (Float, Float) -> Unit,
     onCloseClick: () -> Unit
 ) {
-    val lines by LiveCaptionState.lines.collectAsState()
+    val feed by LiveCaptionState.feed.collectAsState()
     val status by LiveCaptionState.status.collectAsState()
     val errorMsg by LiveCaptionState.errorMessage.collectAsState()
     val lastSpeechTs by LiveCaptionState.lastSpeechTimestampMs.collectAsState()
@@ -213,6 +214,12 @@ private fun LiveCaptionFloatingCard(
 
     val fontSp = settings.captionFontSize.spValue
     val shape = RoundedCornerShape(20.dp)
+    val visibleLines = feed.visibleLines
+    val captionTextDirection = if (settings.captionOutputMode == CaptionOutputMode.PERSIAN) {
+        TextDirection.Rtl
+    } else {
+        TextDirection.ContentOrRtl
+    }
 
     Box(
         modifier = Modifier
@@ -285,23 +292,22 @@ private fun LiveCaptionFloatingCard(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            if (lines.isEmpty()) {
+            if (visibleLines.isEmpty()) {
                 Text(
                     text = "Listening for speech...",
                     style = TextStyle(
                         fontSize = fontSp.sp,
                         lineHeight = (fontSp + 6).sp,
                         color = textMuted,
-                        textDirection = TextDirection.ContentOrRtl
+                        textDirection = captionTextDirection
                     ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth()
                 )
             } else {
-                val recent = lines.takeLast(3)
-                recent.forEachIndexed { idx, line ->
-                    val isLatest = idx == recent.lastIndex
+                visibleLines.forEachIndexed { idx, line ->
+                    val isLatest = idx == visibleLines.lastIndex
                     Text(
                         text = line,
                         style = TextStyle(
@@ -309,7 +315,7 @@ private fun LiveCaptionFloatingCard(
                             lineHeight = (fontSp + 7).sp,
                             fontWeight = if (isLatest) FontWeight.Medium else FontWeight.Normal,
                             color = if (isLatest) textPrimary else textMuted,
-                            textDirection = TextDirection.ContentOrRtl
+                            textDirection = captionTextDirection
                         ),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
