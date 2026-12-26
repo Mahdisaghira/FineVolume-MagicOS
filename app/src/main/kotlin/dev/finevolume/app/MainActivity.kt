@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -33,8 +34,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dagger.hilt.android.AndroidEntryPoint
+import dev.finevolume.app.caption.LiveCaptionState
+import dev.finevolume.app.data.CaptionAudioSource
+import dev.finevolume.app.data.CaptionFontSize
+import dev.finevolume.app.data.CaptionOutputMode
 import dev.finevolume.app.domain.model.BackendType
 import dev.finevolume.app.domain.model.VolumeCapabilities
+import dev.finevolume.app.ui.settings.LiveCaptionSettingsCard
 import dev.finevolume.app.ui.theme.FineVolumeTheme
 import dev.finevolume.app.ui.viewmodel.MainViewModel
 
@@ -45,6 +51,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val openCaptionSettings = intent?.getBooleanExtra(LiveCaptionState.EXTRA_OPEN_CAPTION_SETTINGS, false) == true
         setContent {
             FineVolumeTheme {
                 Surface(
@@ -61,6 +68,7 @@ class MainActivity : ComponentActivity() {
                         capabilities = capabilities,
                         shizukuConnected = shizukuConnected,
                         shizukuPermission = shizukuPermission,
+                        openCaptionSettings = openCaptionSettings,
                         onToggleEnabled = viewModel::updateIsEnabled,
                         onOpenAccessibilitySettings = {
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -69,7 +77,14 @@ class MainActivity : ComponentActivity() {
                         onResolutionChange = viewModel::updateMediaResolution,
                         onIncrementChange = viewModel::updateMediaIncrement,
                         onLongPressIntervalChange = viewModel::updateLongPressRepeatInterval,
-                        onToggleHaptic = viewModel::updateHapticEnabled
+                        onToggleHaptic = viewModel::updateHapticEnabled,
+                        onGeminiApiKeyChange = viewModel::updateGeminiApiKey,
+                        onCaptionOutputModeChange = viewModel::updateCaptionOutputMode,
+                        onCaptionAudioSourceChange = viewModel::updateCaptionAudioSource,
+                        onCaptionFontSizeChange = viewModel::updateCaptionFontSize,
+                        onGeminiModelChange = viewModel::updateGeminiModel,
+                        onGeminiBaseUrlChange = viewModel::updateGeminiBaseUrl,
+                        onCaptionChunkSecondsChange = viewModel::updateCaptionChunkSeconds
                     )
                 }
             }
@@ -84,6 +99,7 @@ fun MainScreen(
     capabilities: VolumeCapabilities,
     shizukuConnected: Boolean,
     shizukuPermission: Boolean,
+    openCaptionSettings: Boolean = false,
     onToggleEnabled: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestShizuku: () -> Unit,
@@ -91,7 +107,19 @@ fun MainScreen(
     onIncrementChange: (Float) -> Unit,
     onLongPressIntervalChange: (Float) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
+    onGeminiApiKeyChange: (String) -> Unit,
+    onCaptionOutputModeChange: (CaptionOutputMode) -> Unit,
+    onCaptionAudioSourceChange: (CaptionAudioSource) -> Unit,
+    onCaptionFontSizeChange: (CaptionFontSize) -> Unit,
+    onGeminiModelChange: (String) -> Unit,
+    onGeminiBaseUrlChange: (String) -> Unit,
+    onCaptionChunkSecondsChange: (Float) -> Unit,
 ) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(openCaptionSettings) {
+        if (openCaptionSettings) scrollState.animateScrollTo(scrollState.maxValue)
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -106,7 +134,7 @@ fun MainScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -157,6 +185,17 @@ fun MainScreen(
             HapticFeedbackCard(
                 hapticEnabled = settings.hapticLevel > 0,
                 onToggle = onToggleHaptic
+            )
+
+            LiveCaptionSettingsCard(
+                settings = settings,
+                onApiKeyChange = onGeminiApiKeyChange,
+                onOutputModeChange = onCaptionOutputModeChange,
+                onAudioSourceChange = onCaptionAudioSourceChange,
+                onFontSizeChange = onCaptionFontSizeChange,
+                onModelChange = onGeminiModelChange,
+                onBaseUrlChange = onGeminiBaseUrlChange,
+                onChunkSecondsChange = onCaptionChunkSecondsChange
             )
         }
     }
