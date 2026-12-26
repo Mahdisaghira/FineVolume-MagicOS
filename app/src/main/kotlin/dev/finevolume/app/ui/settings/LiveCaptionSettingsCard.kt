@@ -60,7 +60,7 @@ fun LiveCaptionSettingsCard(
             apiKeyText = settings.geminiApiKey
             modelText = settings.geminiModel
             baseUrlText = settings.geminiBaseUrl
-            chunkSlider = settings.captionChunkSeconds.coerceIn(1.5f, 4.0f)
+            chunkSlider = settings.captionChunkSeconds.coerceIn(1.0f, 4.0f)
             hasHydratedFromStorage = true
         }
     }
@@ -445,8 +445,8 @@ fun LiveCaptionSettingsCard(
                         value = chunkSlider,
                         onValueChange = { chunkSlider = (it * 2f).roundToInt() / 2f },
                         onValueChangeFinished = { onChunkSecondsChange(chunkSlider) },
-                        valueRange = 1.5f..4.0f,
-                        steps = 4
+                        valueRange = 1.0f..4.0f,
+                        steps = 5
                     )
                 }
             }
