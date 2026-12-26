@@ -58,7 +58,7 @@ class SettingsRepository @Inject constructor(
             }.getOrDefault(CaptionFontSize.MEDIUM),
             geminiModel = prefs[GEMINI_MODEL]?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_MODEL,
             geminiBaseUrl = prefs[GEMINI_BASE_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_BASE_URL,
-            captionChunkSeconds = (prefs[CAPTION_CHUNK_SEC] ?: 2.0f).coerceIn(1.5f, 4.0f),
+            captionChunkSeconds = (prefs[CAPTION_CHUNK_SEC] ?: 2.0f).coerceIn(1.0f, 4.0f),
             isLoaded = true
         )
         cachedSettings = s
@@ -114,7 +114,7 @@ class SettingsRepository @Inject constructor(
         dataStore.edit { it[GEMINI_BASE_URL] = url.trim() }
     }
     suspend fun updateCaptionChunkSeconds(seconds: Float) {
-        dataStore.edit { it[CAPTION_CHUNK_SEC] = seconds.coerceIn(1.5f, 4.0f) }
+        dataStore.edit { it[CAPTION_CHUNK_SEC] = seconds.coerceIn(1.0f, 4.0f) }
     }
     suspend fun saveLiveCaptionSettings(
         apiKey: String,
@@ -126,7 +126,7 @@ class SettingsRepository @Inject constructor(
             prefs[GEMINI_API_KEY] = apiKey.trim()
             prefs[GEMINI_BASE_URL] = baseUrl.trim().ifEmpty { DEFAULT_GEMINI_BASE_URL }
             prefs[GEMINI_MODEL] = model.trim().ifEmpty { DEFAULT_GEMINI_MODEL }
-            prefs[CAPTION_CHUNK_SEC] = chunkSeconds.coerceIn(1.5f, 4.0f)
+            prefs[CAPTION_CHUNK_SEC] = chunkSeconds.coerceIn(1.0f, 4.0f)
         }
     }
 
