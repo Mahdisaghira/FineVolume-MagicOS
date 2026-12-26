@@ -1,17 +1,14 @@
 package dev.finevolume.app.shizuku
 
 import android.content.Context
-import android.media.AudioPlaybackConfiguration
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.os.Process
 import android.util.Log
+import androidx.annotation.Keep
 import kotlin.system.exitProcess
 
-import androidx.annotation.Keep
-
-/**
- * Runs inside the Shizuku (uid 2000 / shell or uid 0 / root) process.
- * Has full access to System APIs, including hidden IPlayer controls.
- */
 @Keep
 class FineVolumeUserService : IFineVolumeService.Stub() {
 
@@ -40,7 +37,6 @@ class FineVolumeUserService : IFineVolumeService.Stub() {
             audioManager = systemContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             packageManager = systemContext.packageManager
 
-            // Pre-cache reflection methods once
             getPlayerProxyMethod = runCatching {
                 AudioPlaybackConfiguration::class.java.getDeclaredMethod("getPlayerProxy").apply {
                     isAccessible = true
@@ -89,17 +85,48 @@ class FineVolumeUserService : IFineVolumeService.Stub() {
         return -1
     }
 
+    private fun isIgnoredSystemPackage(pkg: String): Boolean {
+        if (pkg in SYSTEM_PACKAGES) return true
+        return SYSTEM_PACKAGE_PREFIXES.any { pkg.startsWith(it) }
+    }
+
     private fun getPackageNameForUid(uid: Int): String? {
-        if (uid <= 1000) return null // Kernel & System UIDs
+        val appId = uid % PER_USER_RANGE
+        if (appId < Process.FIRST_APPLICATION_UID) return null
+
         uidPackageCache[uid]?.let { return it }
         val pm = packageManager ?: return null
         return try {
-            val pkgs = pm.getPackagesForUid(uid)
-            val pkg = pkgs?.firstOrNull { it !in SYSTEM_PACKAGES && !it.startsWith("com.android.keyguard") }
-            if (pkg != null) {
-                uidPackageCache[uid] = pkg
+            val candidates = pm.getPackagesForUid(uid)
+                ?.filter { it.isNotBlank() && !isIgnoredSystemPackage(it) }
+                .orEmpty()
+            if (candidates.isEmpty()) return null
+
+            val resolved = if (candidates.size == 1) {
+                candidates.first()
+            } else {
+                candidates.firstOrNull { pkg ->
+                    runCatching { pm.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
+                } ?: candidates.firstOrNull { pkg ->
+                    runCatching {
+                        val label = pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString().trim()
+                        label.isNotEmpty() && label != pkg
+                    }.getOrDefault(false)
+                } ?: candidates.first()
             }
-            pkg
+
+            uidPackageCache[uid] = resolved
+            resolved
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override fun getAppLabel(packageName: String): String? {
+        val pm = packageManager ?: return null
+        return try {
+            val appInfo = pm.getApplicationInfo(packageName, 0)
+            appInfo.loadLabel(pm).toString().trim().takeIf { it.isNotEmpty() }
         } catch (_: Throwable) {
             null
         }
@@ -118,7 +145,6 @@ class FineVolumeUserService : IFineVolumeService.Stub() {
                 if (attrs != null && (streamType == AudioManager.STREAM_MUSIC)) {
                     val uid = getUidForConfig(config)
                     val pkg = if (uid > 0) getPackageNameForUid(uid) else null
-                    // If this app has a specific per-app gain, combine or respect app gain
                     val finalGain = if (pkg != null && appGainMap.containsKey(pkg)) {
                         (appGainMap[pkg] ?: 1.0f) * gain
                     } else {
@@ -173,34 +199,31 @@ class FineVolumeUserService : IFineVolumeService.Stub() {
 
     override fun getActiveAppPackages(): List<String> {
         val am = audioManager ?: return emptyList()
-        val result = mutableSetOf<String>()
+        val result = LinkedHashSet<String>()
         try {
             val configs = am.activePlaybackConfigurations
             if (configs.isEmpty()) return emptyList()
             for (config in configs) {
-                // A player is actively playing if playerState is PLAYER_STATE_STARTED (2).
-                // When volume is reduced to 0 in FineVolume, playerState is STILL 2 (started),
-                // so the app remains visible while actively playing at volume 0.
-                // When the app is closed/stopped, playerState is no longer 2, or the config is removed.
+                val usage = config.audioAttributes?.usage ?: AudioAttributes.USAGE_UNKNOWN
+                if (usage == AudioAttributes.USAGE_ASSISTANCE_SONIFICATION) {
+                    continue
+                }
+
                 val playerState = runCatching {
                     getPlayerStateMethod?.invoke(config) as? Int
                 }.getOrNull()
 
                 val isPlaying = if (playerState != null) {
-                    playerState == 2 // 2 = PLAYER_STATE_STARTED
+                    playerState == PLAYER_STATE_STARTED
                 } else {
-                    val active = isActiveMethod?.invoke(config) as? Boolean ?: true
-                    active || (getUidForConfig(config).let { uid ->
-                        val pkg = if (uid > 0) getPackageNameForUid(uid) else null
-                        pkg != null && appGainMap.containsKey(pkg)
-                    })
+                    runCatching { isActiveMethod?.invoke(config) as? Boolean }.getOrNull() == true
                 }
 
                 if (isPlaying) {
                     val uid = getUidForConfig(config)
                     if (uid > 0) {
                         val pkg = getPackageNameForUid(uid)
-                        if (pkg != null && pkg !in SYSTEM_PACKAGES) {
+                        if (pkg != null && !isIgnoredSystemPackage(pkg)) {
                             result.add(pkg)
                         }
                     }
@@ -238,10 +261,27 @@ class FineVolumeUserService : IFineVolumeService.Stub() {
 
     companion object {
         private const val TAG = "FineVolumeUserService"
+        private const val PLAYER_STATE_STARTED = 2
+        private const val PER_USER_RANGE = 100000
+
         private val SYSTEM_PACKAGES = setOf(
             "android",
             "com.android.systemui",
+            "com.android.phone",
+            "com.android.bluetooth",
+            "com.android.server.telecom",
+            "com.android.settings",
+            "com.android.shell",
+            "com.google.android.gms",
             "dev.finevolume.app"
+        )
+
+        private val SYSTEM_PACKAGE_PREFIXES = listOf(
+            "com.android.keyguard",
+            "com.android.providers.",
+            "com.android.internal.",
+            "com.hihonor.system",
+            "com.huawei.system"
         )
     }
 }
