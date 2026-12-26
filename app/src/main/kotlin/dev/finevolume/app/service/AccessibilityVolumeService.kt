@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import dagger.hilt.android.AndroidEntryPoint
+import dev.finevolume.app.caption.LiveCaptionOverlayController
 import dev.finevolume.app.data.SettingsRepository
 import dev.finevolume.app.domain.*
 import kotlinx.coroutines.*
@@ -25,6 +26,7 @@ class AccessibilityVolumeService : AccessibilityService() {
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var hapticFeedbackManager: HapticFeedbackManager
     @Inject lateinit var volumeOverlayController: VolumeOverlayController
+    @Inject lateinit var liveCaptionOverlayController: LiveCaptionOverlayController
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val dragChannel = kotlinx.coroutines.channels.Channel<Float>(kotlinx.coroutines.channels.Channel.CONFLATED)
@@ -34,6 +36,7 @@ class AccessibilityVolumeService : AccessibilityService() {
         super.onServiceConnected()
         try {
             volumeOverlayController.attachContext(this)
+            liveCaptionOverlayController.attachContext(this)
 
             // Conflated drag processor: prioritizes latest position, drops stale intermediate states
             scope.launch {
@@ -194,6 +197,7 @@ class AccessibilityVolumeService : AccessibilityService() {
         dragChannel.close()
         scope.cancel()
         volumeOverlayController.detachContext()
+        liveCaptionOverlayController.detachContext()
         super.onDestroy()
     }
 }
