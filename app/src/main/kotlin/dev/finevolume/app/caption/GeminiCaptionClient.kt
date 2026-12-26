@@ -9,10 +9,48 @@ import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import kotlin.math.sqrt
 
 object GeminiCaptionClient {
+
+    private const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
+    private const val DEFAULT_MODEL = "gemini-2.5-flash"
+
+    private val WHITESPACE_AND_INVISIBLE_REGEX = Regex("[\\s\\u200B-\\u200D\\uFEFF]+")
+
+    fun sanitizeApiKey(raw: String): String {
+        return raw.replace(WHITESPACE_AND_INVISIBLE_REGEX, "").trim()
+    }
+
+    fun sanitizeBaseUrl(raw: String): String {
+        var cleaned = raw.replace(WHITESPACE_AND_INVISIBLE_REGEX, "").trim()
+        if (cleaned.isEmpty()) return DEFAULT_BASE_URL
+        if (!cleaned.startsWith("http://", ignoreCase = true) && !cleaned.startsWith("https://", ignoreCase = true)) {
+            cleaned = "https://$cleaned"
+        }
+        cleaned = cleaned.trimEnd('/')
+        // Strip accidental trailing /v1beta or /v1 suffix
+        while (cleaned.endsWith("/v1beta", ignoreCase = true) || cleaned.endsWith("/v1", ignoreCase = true)) {
+            cleaned = cleaned.substringBeforeLast('/').trimEnd('/')
+        }
+        return cleaned.ifEmpty { DEFAULT_BASE_URL }
+    }
+
+    fun sanitizeModelName(raw: String): String {
+        var cleaned = raw.replace(WHITESPACE_AND_INVISIBLE_REGEX, "").trim()
+        cleaned = cleaned.trimStart('/')
+        if (cleaned.startsWith("models/", ignoreCase = true)) {
+            cleaned = cleaned.substring("models/".length)
+        }
+        cleaned = cleaned.substringBefore(':').trim('/')
+        return cleaned.ifEmpty { DEFAULT_MODEL }
+    }
+
+    fun buildGenerateContentUrl(baseUrl: String, model: String): String {
+        val cleanBase = sanitizeBaseUrl(baseUrl)
+        val cleanModel = sanitizeModelName(model)
+        return "$cleanBase/v1beta/models/$cleanModel:generateContent"
+    }
 
     fun computeRms(samples: ShortArray, count: Int): Double {
         if (count <= 0) return 0.0
@@ -72,6 +110,37 @@ object GeminiCaptionClient {
         return out.toByteArray()
     }
 
+    fun testConnection(
+        apiKey: String,
+        baseUrl: String,
+        model: String
+    ): Result<String> {
+        val cleanKey = sanitizeApiKey(apiKey)
+        if (cleanKey.isEmpty()) {
+            return Result.failure(IllegalStateException("Missing Gemini API key"))
+        }
+
+        val endpoint = buildGenerateContentUrl(baseUrl, model)
+        val requestBody = JSONObject().apply {
+            put("contents", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().apply { put("text", "Reply with OK") })
+                    })
+                })
+            })
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.0)
+                put("maxOutputTokens", 8)
+            })
+        }
+
+        return executePost(endpoint, cleanKey, requestBody).map {
+            "Connected successfully"
+        }
+    }
+
     fun transcribeOrTranslate(
         wavBytes: ByteArray,
         apiKey: String,
@@ -80,15 +149,12 @@ object GeminiCaptionClient {
         outputMode: CaptionOutputMode,
         recentContext: List<String>
     ): Result<String> {
-        val cleanKey = apiKey.trim()
+        val cleanKey = sanitizeApiKey(apiKey)
         if (cleanKey.isEmpty()) {
             return Result.failure(IllegalStateException("Missing Gemini API key"))
         }
 
-        val cleanBase = baseUrl.trim().trimEnd('/').ifEmpty { "https://generativelanguage.googleapis.com" }
-        val cleanModel = model.trim().ifEmpty { "gemini-2.5-flash" }
-        val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
-        val endpoint = "$cleanBase/v1beta/models/$cleanModel:generateContent?key=$encodedKey"
+        val endpoint = buildGenerateContentUrl(baseUrl, model)
 
         val baseInstruction = when (outputMode) {
             CaptionOutputMode.ORIGINAL ->
@@ -111,6 +177,7 @@ object GeminiCaptionClient {
         val requestBody = JSONObject().apply {
             put("contents", JSONArray().apply {
                 put(JSONObject().apply {
+                    put("role", "user")
                     put("parts", JSONArray().apply {
                         put(JSONObject().apply { put("text", fullPrompt) })
                         put(JSONObject().apply {
@@ -128,6 +195,17 @@ object GeminiCaptionClient {
             })
         }
 
+        return executePost(endpoint, cleanKey, requestBody).map { responseText ->
+            val cleaned = responseText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+            if (cleaned == "\"\"" || cleaned == "''" || cleaned == "...") "" else cleaned
+        }
+    }
+
+    private fun executePost(
+        endpoint: String,
+        cleanApiKey: String,
+        requestBody: JSONObject
+    ): Result<String> {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -136,6 +214,7 @@ object GeminiCaptionClient {
                 readTimeout = 20000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("x-goog-api-key", cleanApiKey)
             }
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -148,40 +227,73 @@ object GeminiCaptionClient {
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
 
             if (code !in 200..299) {
-                val msg = when (code) {
-                    400, 401, 403 -> "Invalid Gemini API key"
-                    404 -> "Invalid Gemini model or URL"
-                    429 -> "Gemini API rate limit reached"
-                    else -> "API error ($code)"
+                val serverError = extractServerErrorMessage(body)
+                val formatted = if (serverError.isNotEmpty()) {
+                    "$code: $serverError"
+                } else {
+                    "$code: ${conn.responseMessage ?: "Request failed"}"
                 }
-                return Result.failure(IOException(msg))
+                return Result.failure(IOException(formatted))
             }
 
-            val json = JSONObject(body)
-            val candidates = json.optJSONArray("candidates")
-            if (candidates == null || candidates.length() == 0) {
-                return Result.success("")
-            }
-            val content = candidates.optJSONObject(0)?.optJSONObject("content")
-            val parts = content?.optJSONArray("parts")
-            val text = buildString {
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        val partText = parts.optJSONObject(i)?.optString("text", "").orEmpty()
-                        if (partText.isNotEmpty()) append(partText)
-                    }
-                }
-            }.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
-
-            // Drop empty quotes or noise-only markers
-            val cleaned = if (text == "\"\"" || text == "''" || text == "...") "" else text
-            Result.success(cleaned)
+            Result.success(parseCandidateText(body))
         } catch (e: IOException) {
-            Result.failure(IOException("Network error"))
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: "Network error"
+            Result.failure(IOException(detail))
         } catch (t: Throwable) {
-            Result.failure(t)
+            val detail = t.message?.takeIf { it.isNotBlank() } ?: "Unexpected error"
+            Result.failure(IOException(detail))
         } finally {
             try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun extractServerErrorMessage(errorBody: String): String {
+        val trimmed = errorBody.trim()
+        if (trimmed.isEmpty()) return ""
+        try {
+            val json = JSONObject(trimmed)
+            val errObj = json.optJSONObject("error")
+            if (errObj != null) {
+                val msg = errObj.optString("message", "").trim()
+                if (msg.isNotEmpty()) return msg.take(160)
+                val status = errObj.optString("status", "").trim()
+                if (status.isNotEmpty()) return status
+            }
+            val topMsg = json.optString("message", "").trim()
+            if (topMsg.isNotEmpty()) return topMsg.take(160)
+        } catch (_: Throwable) {
+            // Non-JSON response (e.g. proxy HTML/plain text)
+        }
+        val singleLine = trimmed
+            .replace(Regex("<[^>]*>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return singleLine.take(120)
+    }
+
+    private fun parseCandidateText(responseBody: String): String {
+        if (responseBody.isBlank()) return ""
+        return try {
+            val json = JSONObject(responseBody)
+            val candidates = json.optJSONArray("candidates") ?: return ""
+            if (candidates.length() == 0) return ""
+
+            val firstCandidate = candidates.optJSONObject(0) ?: return ""
+            val content = firstCandidate.optJSONObject("content") ?: return ""
+            val parts = content.optJSONArray("parts") ?: return ""
+
+            buildString {
+                for (i in 0 until parts.length()) {
+                    val partObj = parts.optJSONObject(i) ?: continue
+                    val partText = partObj.optString("text", "")
+                    if (partText.isNotEmpty()) {
+                        append(partText)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            ""
         }
     }
 }
