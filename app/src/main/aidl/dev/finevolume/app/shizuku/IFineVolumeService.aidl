@@ -6,5 +6,6 @@ interface IFineVolumeService {
     void applyAppGain(String packageName, float gain);
     List<String> getActiveAppPackages();
     float getAppGain(String packageName);
+    String getAppLabel(String packageName);
     void destroy();
 }
