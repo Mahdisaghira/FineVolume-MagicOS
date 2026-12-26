@@ -1,22 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Audio control -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- Package visibility for resolving active audio app names and icons on Android 11+ -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- Online Live Caption & Translation (Gemini REST API + Audio Capture) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Vibration for haptic feedback -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Foreground service -->
+    <!-- Foreground services (Android 14+ typed FGS compliance) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <!-- Notification (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <!-- NO INTERNET PERMISSION — this app is entirely offline -->
 
     <application
         android:name=".FineVolumeApp"
@@ -37,12 +46,14 @@
             </intent-filter>
         </activity>
 
-        <!--
-            AccessibilityVolumeService:
-            Intercepts volume button key events to apply FineVolume's configured
-            resolution/increment. DOES NOT modify OEM volume UI in any way.
-            canRequestFilterKeyEvents=true is required for onKeyEvent to work.
-        -->
+        <!-- Transparent trampoline Activity for MediaProjection and RECORD_AUDIO consent -->
+        <activity
+            android:name=".caption.LiveCaptionConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".service.AccessibilityVolumeService"
             android:exported="true"
@@ -65,11 +76,12 @@
                 android:value="Volume control management for FineVolume" />
         </service>
 
-        <!--
-            ShizukuProvider:
-            Required by Shizuku API for IPC. This does not grant internet
-            or any sensitive permissions — Shizuku uses its own permission model.
-        -->
+        <!-- Dedicated foreground service for Live Caption audio capture & translation -->
+        <service
+            android:name=".caption.LiveCaptionService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone" />
+
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
