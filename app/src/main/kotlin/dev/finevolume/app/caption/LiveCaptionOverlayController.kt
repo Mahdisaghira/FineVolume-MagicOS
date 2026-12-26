@@ -64,7 +64,7 @@ class LiveCaptionOverlayController @Inject constructor(
     private var serviceContext: Context? = null
     private var windowManager: WindowManager? = null
     private var overlayView: ComposeView? = null
-    private var layoutParams: WindowManager.LayoutParams? = null
+    private var overlayLayoutParams: WindowManager.LayoutParams? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val lifecycleRegistry = LifecycleRegistry(this)
@@ -132,7 +132,7 @@ class LiveCaptionOverlayController @Inject constructor(
                         LiveCaptionFloatingCard(
                             settingsRepository = settingsRepository,
                             onDrag = { dx, dy ->
-                                val lp = layoutParams ?: return@LiveCaptionFloatingCard
+                                val lp = overlayLayoutParams ?: return@LiveCaptionFloatingCard
                                 lp.x += dx.roundToInt()
                                 // Gravity.BOTTOM: dragging down decreases y, dragging up increases y
                                 lp.y -= dy.roundToInt()
@@ -145,13 +145,13 @@ class LiveCaptionOverlayController @Inject constructor(
                     }
                 }
 
-                layoutParams = params
+                overlayLayoutParams = params
                 overlayView = view
                 wm.addView(view, params)
             } catch (t: Throwable) {
                 t.printStackTrace()
                 overlayView = null
-                layoutParams = null
+                overlayLayoutParams = null
             }
         }
     }
@@ -164,7 +164,7 @@ class LiveCaptionOverlayController @Inject constructor(
                 } catch (_: Throwable) {}
             }
             overlayView = null
-            layoutParams = null
+            overlayLayoutParams = null
         }
     }
 }
