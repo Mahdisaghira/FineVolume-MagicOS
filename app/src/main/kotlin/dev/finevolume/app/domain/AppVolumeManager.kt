@@ -79,8 +79,14 @@ class AppVolumeManager @Inject constructor(
                 emptyList()
             }
 
-            val sessions = packages.map { pkg ->
-                val meta = appMetadataCache.getAppMetadata(pkg)
+            val sessions = packages.distinct().map { pkg ->
+                val meta = appMetadataCache.getAppMetadata(pkg) { targetPkg ->
+                    try {
+                        service?.getAppLabel(targetPkg)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
                 val currentVol = appVolumeCache[pkg] ?: run {
                     val sGain = try { service?.getAppGain(pkg) ?: 1.0f } catch (_: Throwable) { 1.0f }
                     appVolumeCache[pkg] = sGain
