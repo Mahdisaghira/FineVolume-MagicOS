@@ -44,38 +44,29 @@ fun LiveCaptionSettingsCard(
     onFontSizeChange: (CaptionFontSize) -> Unit,
     onModelChange: (String) -> Unit,
     onBaseUrlChange: (String) -> Unit,
-    onChunkSecondsChange: (Float) -> Unit
+    onChunkSecondsChange: (Float) -> Unit,
+    onSaveSettings: (apiKey: String, baseUrl: String, model: String, chunkSeconds: Float) -> Unit
 ) {
-    var apiKeyText by remember { mutableStateOf(settings.geminiApiKey) }
-    var modelText by remember { mutableStateOf(settings.geminiModel) }
-    var baseUrlText by remember { mutableStateOf(settings.geminiBaseUrl) }
+    var apiKeyText by remember { mutableStateOf("") }
+    var modelText by remember { mutableStateOf("") }
+    var baseUrlText by remember { mutableStateOf("") }
+    var chunkSlider by remember { mutableFloatStateOf(2.0f) }
 
-    // Sync initial DataStore values once when loaded without clobbering user typing
-    var initializedKey by remember { mutableStateOf(false) }
-    LaunchedEffect(settings.geminiApiKey) {
-        if (!initializedKey && settings.geminiApiKey.isNotEmpty() && apiKeyText.isEmpty()) {
+    // Wait until DataStore finishes loading (settings.isLoaded == true) before hydrating text fields
+    // so hardcoded defaults from initial AppSettings() never clobber persisted values on restart.
+    var hasHydratedFromStorage by remember { mutableStateOf(false) }
+    LaunchedEffect(settings.isLoaded) {
+        if (settings.isLoaded && !hasHydratedFromStorage) {
             apiKeyText = settings.geminiApiKey
-            initializedKey = true
-        }
-    }
-    var initializedModel by remember { mutableStateOf(false) }
-    LaunchedEffect(settings.geminiModel) {
-        if (!initializedModel && settings.geminiModel.isNotEmpty()) {
             modelText = settings.geminiModel
-            initializedModel = true
-        }
-    }
-    var initializedUrl by remember { mutableStateOf(false) }
-    LaunchedEffect(settings.geminiBaseUrl) {
-        if (!initializedUrl && settings.geminiBaseUrl.isNotEmpty()) {
             baseUrlText = settings.geminiBaseUrl
-            initializedUrl = true
+            chunkSlider = settings.captionChunkSeconds.coerceIn(1.5f, 4.0f)
+            hasHydratedFromStorage = true
         }
     }
 
     var showApiKey by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
-    var chunkSlider by remember(settings.captionChunkSeconds) { mutableFloatStateOf(settings.captionChunkSeconds) }
     var fontSlider by remember(settings.captionFontSize) {
         mutableFloatStateOf(
             when (settings.captionFontSize) {
@@ -90,6 +81,7 @@ fun LiveCaptionSettingsCard(
     var isTesting by remember { mutableStateOf(false) }
     var testSuccess by remember { mutableStateOf<Boolean?>(null) }
     var testMessage by remember { mutableStateOf<String?>(null) }
+    var savedBannerVisible by remember { mutableStateOf(false) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -132,6 +124,7 @@ fun LiveCaptionSettingsCard(
                     onApiKeyChange(it)
                     testSuccess = null
                     testMessage = null
+                    savedBannerVisible = false
                 },
                 label = { Text("Gemini API Key") },
                 placeholder = { Text("AIza...") },
@@ -151,49 +144,94 @@ fun LiveCaptionSettingsCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Test Connection Button + Live Status Result
-            Button(
-                onClick = {
-                    if (!isTesting) {
-                        isTesting = true
-                        testSuccess = null
-                        testMessage = null
-                        val currentKey = apiKeyText
-                        val currentUrl = baseUrlText
-                        val currentModel = modelText
-                        coroutineScope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                GeminiCaptionClient.testConnection(
-                                    apiKey = currentKey,
-                                    baseUrl = currentUrl,
-                                    model = currentModel
-                                )
-                            }
-                            isTesting = false
-                            result.onSuccess { msg ->
-                                testSuccess = true
-                                testMessage = msg
-                            }.onFailure { err ->
-                                testSuccess = false
-                                testMessage = err.message ?: "Connection failed"
+            // Save Settings + Test Connection Buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onSaveSettings(apiKeyText, baseUrlText, modelText, chunkSlider)
+                        savedBannerVisible = true
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Save Settings")
+                }
+
+                Button(
+                    onClick = {
+                        if (!isTesting) {
+                            onSaveSettings(apiKeyText, baseUrlText, modelText, chunkSlider)
+                            isTesting = true
+                            testSuccess = null
+                            testMessage = null
+                            savedBannerVisible = false
+                            val currentKey = apiKeyText
+                            val currentUrl = baseUrlText
+                            val currentModel = modelText
+                            coroutineScope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    GeminiCaptionClient.testConnection(
+                                        apiKey = currentKey,
+                                        baseUrl = currentUrl,
+                                        model = currentModel
+                                    )
+                                }
+                                isTesting = false
+                                result.onSuccess { msg ->
+                                    testSuccess = true
+                                    testMessage = msg
+                                }.onFailure { err ->
+                                    testSuccess = false
+                                    testMessage = err.message ?: "Connection failed"
+                                }
                             }
                         }
+                    },
+                    enabled = !isTesting,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (isTesting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Testing...")
+                    } else {
+                        Text("Test Connection")
                     }
-                },
-                enabled = !isTesting,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (isTesting) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary
+                }
+            }
+
+            if (savedBannerVisible && testMessage == null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val okColor = Color(0xFF34C759)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(okColor.copy(alpha = 0.14f))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = okColor,
+                        modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Testing Connection...")
-                } else {
-                    Text("Test Connection")
+                    Text(
+                        text = "Settings saved",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = okColor
+                    )
                 }
             }
 
@@ -359,6 +397,7 @@ fun LiveCaptionSettingsCard(
                             onModelChange(it)
                             testSuccess = null
                             testMessage = null
+                            savedBannerVisible = false
                         },
                         label = { Text("Model Name") },
                         singleLine = true,
@@ -375,6 +414,7 @@ fun LiveCaptionSettingsCard(
                             onBaseUrlChange(it)
                             testSuccess = null
                             testMessage = null
+                            savedBannerVisible = false
                         },
                         label = { Text("API Base URL") },
                         singleLine = true,
@@ -405,7 +445,7 @@ fun LiveCaptionSettingsCard(
                         value = chunkSlider,
                         onValueChange = { chunkSlider = (it * 2f).roundToInt() / 2f },
                         onValueChangeFinished = { onChunkSecondsChange(chunkSlider) },
-                        valueRange = 2.5f..5.0f,
+                        valueRange = 1.5f..4.0f,
                         steps = 4
                     )
                 }
