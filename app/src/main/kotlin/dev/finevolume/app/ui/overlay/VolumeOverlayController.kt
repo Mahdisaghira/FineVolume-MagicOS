@@ -2,9 +2,9 @@ package dev.finevolume.app.ui.overlay
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.media.AudioManager
-import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -175,20 +175,6 @@ class VolumeOverlayController @Inject constructor(
         }
     }
 
-    private fun applyOptionalBlur(params: WindowManager.LayoutParams, radiusDp: Int) {
-        params.dimAmount = 0f
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try {
-                val wm = windowManager
-                if (wm != null && wm.isCrossWindowBlurEnabled) {
-                    val density = serviceContext?.resources?.displayMetrics?.density ?: 3f
-                    params.flags = params.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-                    params.blurBehindRadius = (radiusDp * density).roundToInt().coerceIn(8, 80)
-                }
-            } catch (_: Throwable) {}
-        }
-    }
-
     private fun ensureLifecycleResumed() {
         if (lifecycleRegistry.currentState < Lifecycle.State.STARTED) {
             lifecycleRegistry.currentState = Lifecycle.State.STARTED
@@ -207,6 +193,8 @@ class VolumeOverlayController @Inject constructor(
             val ctx = serviceContext!!
 
             collapsedView = ComposeView(ctx).apply {
+                setBackgroundColor(Color.TRANSPARENT)
+                elevation = 0f
                 setViewTreeLifecycleOwner(this@VolumeOverlayController)
                 setViewTreeSavedStateRegistryOwner(this@VolumeOverlayController)
                 setViewTreeViewModelStoreOwner(this@VolumeOverlayController)
@@ -266,7 +254,7 @@ class VolumeOverlayController @Inject constructor(
                 gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
                 x = (12 * density).roundToInt()
                 y = 0
-                applyOptionalBlur(this, radiusDp = 18)
+                dimAmount = 0f
             }
 
             windowManager?.addView(collapsedView, params)
@@ -299,6 +287,8 @@ class VolumeOverlayController @Inject constructor(
             val ctx = serviceContext!!
 
             val view = ComposeView(ctx).apply {
+                setBackgroundColor(Color.TRANSPARENT)
+                elevation = 0f
                 setViewTreeLifecycleOwner(this@VolumeOverlayController)
                 setViewTreeSavedStateRegistryOwner(this@VolumeOverlayController)
                 setViewTreeViewModelStoreOwner(this@VolumeOverlayController)
@@ -356,7 +346,7 @@ class VolumeOverlayController @Inject constructor(
                 gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
                 x = (12 * density).roundToInt()
                 y = 0
-                applyOptionalBlur(this, radiusDp = 24)
+                dimAmount = 0f
             }
 
             windowManager?.addView(expandedView, params)
@@ -387,104 +377,6 @@ class VolumeOverlayController @Inject constructor(
             } catch (t: Throwable) {
                 t.printStackTrace()
             }
-        }
-    }
-}
-
-object LiveCaptionHelper {
-    fun isEnabled(context: Context): Boolean {
-        return try {
-            val odi = Settings.Secure.getInt(context.contentResolver, "odi_captions_enabled", -1)
-            if (odi != -1) {
-                odi == 1
-            } else {
-                val acc = Settings.Secure.getInt(context.contentResolver, "accessibility_captioning_enabled", -1)
-                if (acc != -1) {
-                    acc == 1
-                } else {
-                    val captioning = context.getSystemService(Context.CAPTIONING_SERVICE) as? android.view.accessibility.CaptioningManager
-                    captioning?.isEnabled ?: false
-                }
-            }
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    fun toggle(context: Context, onStateChanged: (Boolean) -> Unit) {
-        val currentState = isEnabled(context)
-        val targetState = !currentState
-        val targetVal = if (targetState) 1 else 0
-        var toggled = false
-
-        try {
-            Settings.Secure.putInt(context.contentResolver, "odi_captions_enabled", targetVal)
-            Settings.Secure.putInt(context.contentResolver, "accessibility_captioning_enabled", targetVal)
-            toggled = true
-        } catch (_: Throwable) {}
-
-        if (!toggled) {
-            try {
-                if (rikka.shizuku.Shizuku.pingBinder() &&
-                    rikka.shizuku.Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    val newProcMethod = rikka.shizuku.Shizuku::class.java.getDeclaredMethod(
-                        "newProcess",
-                        Array<String>::class.java,
-                        Array<String>::class.java,
-                        String::class.java
-                    )
-                    newProcMethod.isAccessible = true
-                    val p = newProcMethod.invoke(
-                        null,
-                        arrayOf("settings", "put", "secure", "odi_captions_enabled", targetVal.toString()),
-                        null,
-                        null
-                    ) as? java.lang.Process
-                    p?.waitFor()
-
-                    val p2 = newProcMethod.invoke(
-                        null,
-                        arrayOf("settings", "put", "secure", "accessibility_captioning_enabled", targetVal.toString()),
-                        null,
-                        null
-                    ) as? java.lang.Process
-                    p2?.waitFor()
-                    toggled = true
-                }
-            } catch (_: Throwable) {}
-        }
-
-        if (!toggled) {
-            try {
-                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings put secure odi_captions_enabled $targetVal; settings put secure accessibility_captioning_enabled $targetVal"))
-                if (p.waitFor() == 0) {
-                    toggled = true
-                }
-            } catch (_: Throwable) {}
-        }
-
-        if (toggled) {
-            onStateChanged(targetState)
-            Toast.makeText(
-                context,
-                if (targetState) "Live Caption On" else "Live Caption Off",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        val intents = listOf(
-            Intent("com.android.settings.action.LIVE_CAPTION"),
-            Intent(Settings.ACTION_CAPTIONING_SETTINGS),
-            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-        )
-        for (intent in intents) {
-            try {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-                Toast.makeText(context, "Opening Live Caption Settings", Toast.LENGTH_SHORT).show()
-                return
-            } catch (_: Throwable) {}
         }
     }
 }
