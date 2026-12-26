@@ -32,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -46,6 +48,8 @@ class LiveCaptionService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var captureJob: Job? = null
+    private var networkJob: Job? = null
+    private var chunkChannel: Channel<ByteArray>? = null
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
 
@@ -79,7 +83,6 @@ class LiveCaptionService : Service() {
                     stopCaptioning()
                     return START_NOT_STICKY
                 }
-                // Android 14+ requirement: MUST enter foreground with MEDIA_PROJECTION type BEFORE getMediaProjection()
                 startForegroundSafe(useMediaProjection = true)
                 startCaptureLoop(useMediaProjection = true, resultCode = resultCode, resultData = resultData)
             }
@@ -137,13 +140,56 @@ class LiveCaptionService : Service() {
     @SuppressLint("MissingPermission")
     private fun startCaptureLoop(useMediaProjection: Boolean, resultCode: Int, resultData: Intent?) {
         captureJob?.cancel()
+        networkJob?.cancel()
+        chunkChannel?.close()
         releaseAudioResources()
 
         LiveCaptionState.setRunning(true)
         overlayController.show(onCloseClick = { stopCaptioning() })
 
+        // Bounded queue: drop oldest stale chunks if > 2 are backed up so captions stay live
+        val channel = Channel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        chunkChannel = channel
+
+        // Dedicated network consumer coroutine (never blocks AudioRecord)
+        networkJob = serviceScope.launch {
+            // Ensure latest persisted settings are loaded from DataStore before first request
+            settingsRepository.getLatestSettings()
+
+            for (wavBytes in channel) {
+                if (!isActive || !LiveCaptionState.isRunning.value) break
+                val currentSettings = settingsRepository.cachedSettings
+                val contextLines = LiveCaptionState.lines.value.takeLast(2)
+
+                LiveCaptionState.setStatus(CaptionStatus.TRANSLATING)
+                val result = GeminiCaptionClient.transcribeOrTranslate(
+                    wavBytes = wavBytes,
+                    apiKey = currentSettings.geminiApiKey,
+                    baseUrl = currentSettings.geminiBaseUrl,
+                    model = currentSettings.geminiModel,
+                    outputMode = currentSettings.captionOutputMode,
+                    recentContext = contextLines
+                )
+                result.onSuccess { text ->
+                    if (text.isNotBlank()) {
+                        LiveCaptionState.appendLine(text)
+                    }
+                    if (LiveCaptionState.isRunning.value) {
+                        LiveCaptionState.setStatus(CaptionStatus.LISTENING)
+                    }
+                }.onFailure { err ->
+                    val msg = err.message ?: "Caption error"
+                    LiveCaptionState.setError(msg)
+                }
+            }
+        }
+
+        // Dedicated non-blocking AudioRecord producer coroutine
         captureJob = serviceScope.launch {
             try {
+                // Always read latest persisted settings directly from storage on startup
+                settingsRepository.getLatestSettings()
+
                 val minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -192,11 +238,10 @@ class LiveCaptionService : Service() {
                 record.startRecording()
                 LiveCaptionState.setStatus(CaptionStatus.LISTENING)
 
-                val readChunk = ShortArray(2048)
+                val readChunk = ShortArray(1600)
 
                 while (isActive && LiveCaptionState.isRunning.value) {
-                    val settings = settingsRepository.cachedSettings
-                    val chunkSec = settings.captionChunkSeconds.coerceIn(2.5f, 5.0f)
+                    val chunkSec = settingsRepository.cachedSettings.captionChunkSeconds.coerceIn(1.5f, 4.0f)
                     val targetSamples = (SAMPLE_RATE * chunkSec).toInt()
                     val chunkBuffer = ShortArray(targetSamples)
                     var collected = 0
@@ -216,41 +261,18 @@ class LiveCaptionService : Service() {
                         continue
                     }
 
-                    // Simple RMS Voice Activity Detection (VAD) to skip silent chunks
+                    // Fast RMS + peak Voice Activity Detection (VAD) to skip silent chunks immediately
                     val rms = GeminiCaptionClient.computeRms(chunkBuffer, collected)
-                    if (rms < SILENCE_RMS_THRESHOLD) {
+                    val peak = GeminiCaptionClient.computePeak(chunkBuffer, collected)
+                    if (rms < SILENCE_RMS_THRESHOLD && peak < SILENCE_PEAK_THRESHOLD) {
                         continue
                     }
 
                     val pcmBytes = GeminiCaptionClient.shortsToLittleEndianBytes(chunkBuffer, collected)
                     val wavBytes = GeminiCaptionClient.encodePcm16MonoToWav(pcmBytes, SAMPLE_RATE)
 
-                    val currentSettings = settingsRepository.cachedSettings
-                    val contextLines = LiveCaptionState.lines.value.takeLast(2)
-
-                    // Dispatch network request asynchronously so audio capture stays smooth
-                    serviceScope.launch {
-                        LiveCaptionState.setStatus(CaptionStatus.TRANSLATING)
-                        val result = GeminiCaptionClient.transcribeOrTranslate(
-                            wavBytes = wavBytes,
-                            apiKey = currentSettings.geminiApiKey,
-                            baseUrl = currentSettings.geminiBaseUrl,
-                            model = currentSettings.geminiModel,
-                            outputMode = currentSettings.captionOutputMode,
-                            recentContext = contextLines
-                        )
-                        result.onSuccess { text ->
-                            if (text.isNotBlank()) {
-                                LiveCaptionState.appendLine(text)
-                            }
-                            if (LiveCaptionState.isRunning.value) {
-                                LiveCaptionState.setStatus(CaptionStatus.LISTENING)
-                            }
-                        }.onFailure { err ->
-                            val msg = err.message ?: "Caption error"
-                            LiveCaptionState.setError(msg)
-                        }
-                    }
+                    // Non-blocking enqueue; stale chunks (> 2 backed up) are dropped automatically
+                    channel.trySend(wavBytes)
                 }
             } catch (t: Throwable) {
                 val msg = t.message ?: "Audio capture error"
@@ -263,26 +285,22 @@ class LiveCaptionService : Service() {
     }
 
     private fun releaseAudioResources() {
-        try {
-            audioRecord?.stop()
-        } catch (_: Throwable) {}
-        try {
-            audioRecord?.release()
-        } catch (_: Throwable) {}
+        try { audioRecord?.stop() } catch (_: Throwable) {}
+        try { audioRecord?.release() } catch (_: Throwable) {}
         audioRecord = null
 
-        try {
-            mediaProjection?.unregisterCallback(projectionCallback)
-        } catch (_: Throwable) {}
-        try {
-            mediaProjection?.stop()
-        } catch (_: Throwable) {}
+        try { mediaProjection?.unregisterCallback(projectionCallback) } catch (_: Throwable) {}
+        try { mediaProjection?.stop() } catch (_: Throwable) {}
         mediaProjection = null
     }
 
     private fun stopCaptioning() {
         captureJob?.cancel()
         captureJob = null
+        networkJob?.cancel()
+        networkJob = null
+        chunkChannel?.close()
+        chunkChannel = null
         releaseAudioResources()
         overlayController.hide()
         LiveCaptionState.reset()
@@ -294,6 +312,8 @@ class LiveCaptionService : Service() {
 
     override fun onDestroy() {
         captureJob?.cancel()
+        networkJob?.cancel()
+        chunkChannel?.close()
         releaseAudioResources()
         overlayController.hide()
         LiveCaptionState.reset()
@@ -311,6 +331,7 @@ class LiveCaptionService : Service() {
         private const val CHANNEL_ID = "finevolume_live_caption"
         private const val NOTIFICATION_ID = 4207
         private const val SAMPLE_RATE = 16000
-        private const val SILENCE_RMS_THRESHOLD = 180.0
+        private const val SILENCE_RMS_THRESHOLD = 160.0
+        private const val SILENCE_PEAK_THRESHOLD = 600
     }
 }
