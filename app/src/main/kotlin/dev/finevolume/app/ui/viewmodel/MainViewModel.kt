@@ -5,6 +5,9 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.finevolume.app.backend.BackendSelector
 import dev.finevolume.app.data.AppSettings
+import dev.finevolume.app.data.CaptionAudioSource
+import dev.finevolume.app.data.CaptionFontSize
+import dev.finevolume.app.data.CaptionOutputMode
 import dev.finevolume.app.data.SettingsRepository
 import dev.finevolume.app.domain.model.BackendType
 import dev.finevolume.app.domain.model.VolumeCapabilities
@@ -69,5 +72,33 @@ class MainViewModel @Inject constructor(
 
     fun requestShizukuPermission() {
         shizukuManager.requestPermission()
+    }
+
+    fun updateGeminiApiKey(apiKey: String) {
+        viewModelScope.launch { settingsRepository.updateGeminiApiKey(apiKey) }
+    }
+
+    fun updateCaptionOutputMode(mode: CaptionOutputMode) {
+        viewModelScope.launch { settingsRepository.updateCaptionOutputMode(mode) }
+    }
+
+    fun updateCaptionAudioSource(source: CaptionAudioSource) {
+        viewModelScope.launch { settingsRepository.updateCaptionAudioSource(source) }
+    }
+
+    fun updateCaptionFontSize(size: CaptionFontSize) {
+        viewModelScope.launch { settingsRepository.updateCaptionFontSize(size) }
+    }
+
+    fun updateGeminiModel(model: String) {
+        viewModelScope.launch { settingsRepository.updateGeminiModel(model) }
+    }
+
+    fun updateGeminiBaseUrl(url: String) {
+        viewModelScope.launch { settingsRepository.updateGeminiBaseUrl(url) }
+    }
+
+    fun updateCaptionChunkSeconds(seconds: Float) {
+        viewModelScope.launch { settingsRepository.updateCaptionChunkSeconds(seconds) }
     }
 }
