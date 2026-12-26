@@ -186,7 +186,7 @@ object GeminiCaptionClient {
                 })
                 put("generationConfig", JSONObject().apply {
                     put("temperature", 0.0)
-                    put("maxOutputTokens", 8)
+                    put("maxOutputTokens", 16)
                     if (includeThinkingConfig) {
                         put("thinkingConfig", JSONObject().apply {
                             put("thinkingBudget", 0)
@@ -203,11 +203,13 @@ object GeminiCaptionClient {
         }
 
         val errMsg = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        if (useThinking && isThinkingConfigError(errMsg)) {
-            modelsWithoutThinkingConfig.add(cleanModel)
-            return executePost(endpoint, cleanKey, buildPingBody(false)).map {
-                "Connected successfully"
+        if (useThinking && errMsg.startsWith("400:")) {
+            val retryAttempt = executePost(endpoint, cleanKey, buildPingBody(false))
+            if (retryAttempt.isSuccess) {
+                modelsWithoutThinkingConfig.add(cleanModel)
+                return Result.success("Connected successfully")
             }
+            return retryAttempt.map { "Connected successfully" }
         }
 
         return firstAttempt.map { "Connected successfully" }
@@ -280,20 +282,15 @@ object GeminiCaptionClient {
         }
 
         val errMsg = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        if (useThinking && isThinkingConfigError(errMsg)) {
-            modelsWithoutThinkingConfig.add(cleanModel)
-            return executeSseStream(endpoint, cleanKey, buildAudioBody(false), onPartialText)
+        if (useThinking && errMsg.startsWith("400:")) {
+            val retryAttempt = executeSseStream(endpoint, cleanKey, buildAudioBody(false), onPartialText)
+            if (retryAttempt.isSuccess) {
+                modelsWithoutThinkingConfig.add(cleanModel)
+            }
+            return retryAttempt
         }
 
         return firstAttempt
-    }
-
-    private fun isThinkingConfigError(errorMessage: String): Boolean {
-        if (!errorMessage.startsWith("400:")) return false
-        return errorMessage.contains("thinkingConfig", ignoreCase = true) ||
-            errorMessage.contains("thinkingBudget", ignoreCase = true) ||
-            errorMessage.contains("thinking_config", ignoreCase = true) ||
-            errorMessage.contains("thinking_budget", ignoreCase = true)
     }
 
     private fun executeSseStream(
@@ -434,6 +431,8 @@ object GeminiCaptionClient {
             if (topMsg.isNotEmpty()) return topMsg.take(160)
         } catch (_: Throwable) {}
         val singleLine = trimmed
+            .replace(Regex("<style[^>]*>[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("<script[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("<[^>]*>"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
