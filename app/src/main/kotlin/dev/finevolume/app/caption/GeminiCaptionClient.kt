@@ -2,21 +2,39 @@ package dev.finevolume.app.caption
 
 import android.util.Base64
 import dev.finevolume.app.data.CaptionOutputMode
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 object GeminiCaptionClient {
 
     private const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
-    private const val DEFAULT_MODEL = "gemini-2.5-flash"
+    private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
     private val WHITESPACE_AND_INVISIBLE_REGEX = Regex("[\\s\\u200B-\\u200D\\uFEFF]+")
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    // Single shared OkHttpClient with HTTP/2, connection pooling, and Keep-Alive
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     fun sanitizeApiKey(raw: String): String {
         return raw.replace(WHITESPACE_AND_INVISIBLE_REGEX, "").trim()
@@ -29,7 +47,6 @@ object GeminiCaptionClient {
             cleaned = "https://$cleaned"
         }
         cleaned = cleaned.trimEnd('/')
-        // Strip accidental trailing /v1beta or /v1 suffix
         while (cleaned.endsWith("/v1beta", ignoreCase = true) || cleaned.endsWith("/v1", ignoreCase = true)) {
             cleaned = cleaned.substringBeforeLast('/').trimEnd('/')
         }
@@ -60,6 +77,15 @@ object GeminiCaptionClient {
             sum += s * s
         }
         return sqrt(sum / count.toDouble())
+    }
+
+    fun computePeak(samples: ShortArray, count: Int): Int {
+        var peak = 0
+        for (i in 0 until count) {
+            val v = abs(samples[i].toInt())
+            if (v > peak) peak = v
+        }
+        return peak
     }
 
     fun shortsToLittleEndianBytes(samples: ShortArray, count: Int): ByteArray {
@@ -98,7 +124,7 @@ object GeminiCaptionClient {
         writeAscii("WAVE")
         writeAscii("fmt ")
         writeIntLE(16)
-        writeShortLE(1) // PCM
+        writeShortLE(1)
         writeShortLE(channels)
         writeIntLE(sampleRate)
         writeIntLE(byteRate)
@@ -126,7 +152,7 @@ object GeminiCaptionClient {
                 put(JSONObject().apply {
                     put("role", "user")
                     put("parts", JSONArray().apply {
-                        put(JSONObject().apply { put("text", "Reply with OK") })
+                        put(JSONObject().apply { put("text", "OK") })
                     })
                 })
             })
@@ -158,16 +184,16 @@ object GeminiCaptionClient {
 
         val baseInstruction = when (outputMode) {
             CaptionOutputMode.ORIGINAL ->
-                "Transcribe the spoken audio verbatim in its original language (including Persian, English, etc.). Output ONLY the spoken text. If there is only music, noise, or silence, output an empty string."
+                "Transcribe spoken speech verbatim in its original language. Output ONLY the text, or empty string if silent/music."
             CaptionOutputMode.PERSIAN ->
-                "Listen to the audio in any language and translate the spoken dialogue into natural, fluent Persian (Farsi). Output ONLY the Persian subtitle text without any explanation, prefix, or timestamps. If there is only music, noise, or silence, output an empty string."
+                "Translate spoken speech into natural Persian (Farsi). Output ONLY the Persian subtitle, or empty string if silent/music."
             CaptionOutputMode.ENGLISH ->
-                "Listen to the audio in any language and translate the spoken dialogue into natural English. Output ONLY the English subtitle text without explanation or timestamps. If only music, noise, or silence, output an empty string."
+                "Translate spoken speech into natural English. Output ONLY the English subtitle, or empty string if silent/music."
         }
 
         val fullPrompt = if (recentContext.isNotEmpty()) {
             val ctx = recentContext.takeLast(2).joinToString(" | ")
-            "$baseInstruction\nPrevious subtitle context (do not repeat): $ctx"
+            "$baseInstruction\nPrev: $ctx"
         } else {
             baseInstruction
         }
@@ -190,8 +216,8 @@ object GeminiCaptionClient {
                 })
             })
             put("generationConfig", JSONObject().apply {
-                put("temperature", 0.1)
-                put("maxOutputTokens", 256)
+                put("temperature", 0.0)
+                put("maxOutputTokens", 128)
             })
         }
 
@@ -206,45 +232,36 @@ object GeminiCaptionClient {
         cleanApiKey: String,
         requestBody: JSONObject
     ): Result<String> {
-        var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 10000
-                readTimeout = 20000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("x-goog-api-key", cleanApiKey)
-            }
+            val req = Request.Builder()
+                .url(endpoint)
+                .header("x-goog-api-key", cleanApiKey)
+                .header("Connection", "keep-alive")
+                .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(requestBody.toString())
-                writer.flush()
-            }
+            httpClient.newCall(req).execute().use { response ->
+                val code = response.code
+                val body = response.body?.string().orEmpty()
 
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-            if (code !in 200..299) {
-                val serverError = extractServerErrorMessage(body)
-                val formatted = if (serverError.isNotEmpty()) {
-                    "$code: $serverError"
-                } else {
-                    "$code: ${conn.responseMessage ?: "Request failed"}"
+                if (!response.isSuccessful) {
+                    val serverError = extractServerErrorMessage(body)
+                    val formatted = if (serverError.isNotEmpty()) {
+                        "$code: $serverError"
+                    } else {
+                        "$code: ${response.message.ifBlank { "Request failed" }}"
+                    }
+                    return Result.failure(IOException(formatted))
                 }
-                return Result.failure(IOException(formatted))
-            }
 
-            Result.success(parseCandidateText(body))
+                Result.success(parseCandidateText(body))
+            }
         } catch (e: IOException) {
             val detail = e.message?.takeIf { it.isNotBlank() } ?: "Network error"
             Result.failure(IOException(detail))
         } catch (t: Throwable) {
             val detail = t.message?.takeIf { it.isNotBlank() } ?: "Unexpected error"
             Result.failure(IOException(detail))
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
 
@@ -262,9 +279,7 @@ object GeminiCaptionClient {
             }
             val topMsg = json.optString("message", "").trim()
             if (topMsg.isNotEmpty()) return topMsg.take(160)
-        } catch (_: Throwable) {
-            // Non-JSON response (e.g. proxy HTML/plain text)
-        }
+        } catch (_: Throwable) {}
         val singleLine = trimmed
             .replace(Regex("<[^>]*>"), " ")
             .replace(Regex("\\s+"), " ")
