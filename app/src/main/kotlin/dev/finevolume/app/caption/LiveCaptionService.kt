@@ -32,18 +32,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
-
-private data class AudioChunkPayload(
-    val seqId: Long,
-    val createdAtMs: Long,
-    val wavBytes: ByteArray
-)
 
 @AndroidEntryPoint
 class LiveCaptionService : Service() {
@@ -55,13 +48,13 @@ class LiveCaptionService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var captureJob: Job? = null
-    private val networkJobs = mutableListOf<Job>()
-    private var chunkChannel: Channel<AudioChunkPayload>? = null
+    private var reconnectJob: Job? = null
+    @Volatile
+    private var activeSession: LiveSessionHandle? = null
+    private val reconnectAttempts = AtomicInteger(0)
+
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
-
-    private val chunkSeqCounter = AtomicLong(0L)
-    private val inFlightRequests = AtomicInteger(0)
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -79,7 +72,7 @@ class LiveCaptionService : Service() {
             }
             ACTION_START_MIC -> {
                 startForegroundSafe(useMediaProjection = false)
-                startCaptureLoop(useMediaProjection = false, resultCode = Activity.RESULT_CANCELED, resultData = null)
+                startLiveStreaming(useMediaProjection = false, resultCode = Activity.RESULT_CANCELED, resultData = null)
             }
             ACTION_START_PROJECTION -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -94,7 +87,7 @@ class LiveCaptionService : Service() {
                     return START_NOT_STICKY
                 }
                 startForegroundSafe(useMediaProjection = true)
-                startCaptureLoop(useMediaProjection = true, resultCode = resultCode, resultData = resultData)
+                startLiveStreaming(useMediaProjection = true, resultCode = resultCode, resultData = resultData)
             }
         }
         return START_NOT_STICKY
@@ -112,7 +105,7 @@ class LiveCaptionService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("FineVolume Live Caption")
-            .setContentText(if (useMediaProjection) "Capturing internal media audio" else "Listening via microphone")
+            .setContentText(if (useMediaProjection) "Live translating internal media audio" else "Live translating microphone audio")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setSilent(true)
@@ -147,84 +140,119 @@ class LiveCaptionService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun cancelWorkers() {
-        captureJob?.cancel()
-        captureJob = null
-        networkJobs.forEach { it.cancel() }
-        networkJobs.clear()
-        chunkChannel?.close()
-        chunkChannel = null
-        inFlightRequests.set(0)
+    private fun closeActiveSession() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        activeSession?.close()
+        activeSession = null
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startCaptureLoop(useMediaProjection: Boolean, resultCode: Int, resultData: Intent?) {
-        cancelWorkers()
-        releaseAudioResources()
-        chunkSeqCounter.set(0L)
+    private fun connectWebSocketSession() {
+        if (!LiveCaptionState.isRunning.value) return
+        val currentSettings = settingsRepository.cachedSettings
+        val apiKey = GeminiCaptionClient.sanitizeApiKey(currentSettings.geminiApiKey)
+        if (apiKey.isEmpty()) {
+            LiveCaptionState.setError("Missing Gemini API key")
+            return
+        }
 
-        LiveCaptionState.setRunning(true)
-        overlayController.show(onCloseClick = { stopCaptioning() })
+        activeSession?.close()
+        activeSession = null
 
-        // Conflated / latest-only channel so stale chunks never accumulate in a queue
-        val channel = Channel<AudioChunkPayload>(capacity = Channel.CONFLATED)
-        chunkChannel = channel
+        val session = GeminiCaptionClient.openLiveSession(
+            apiKey = apiKey,
+            baseUrl = currentSettings.geminiBaseUrl,
+            model = currentSettings.geminiModel,
+            outputMode = currentSettings.captionOutputMode,
+            callbacks = object : LiveSessionCallbacks {
+                override fun onSetupComplete() {
+                    reconnectAttempts.set(0)
+                    if (LiveCaptionState.isRunning.value) {
+                        LiveCaptionState.setStatus(CaptionStatus.LISTENING)
+                    }
+                }
 
-        // Up to 2 concurrent in-flight SSE requests tracked by sequence ID
-        repeat(MAX_CONCURRENT_REQUESTS) {
-            val worker = serviceScope.launch {
-                settingsRepository.getLatestSettings()
+                override fun onTranscriptDelta(text: String) {
+                    if (LiveCaptionState.isRunning.value) {
+                        LiveCaptionState.appendStreamingFragment(text)
+                    }
+                }
 
-                for (chunk in channel) {
-                    if (!isActive || !LiveCaptionState.isRunning.value) break
+                override fun onTurnComplete() {
+                    if (LiveCaptionState.isRunning.value) {
+                        LiveCaptionState.onTurnComplete()
+                    }
+                }
 
-                    // Drop any queued chunk older than 2.5s so captions never drift behind live audio
-                    val ageMs = System.currentTimeMillis() - chunk.createdAtMs
-                    if (ageMs > MAX_QUEUED_CHUNK_AGE_MS) continue
+                override fun onGoAway(reason: String) {
+                    if (LiveCaptionState.isRunning.value) {
+                        scheduleReconnect(isGoAway = true, lastError = reason)
+                    }
+                }
 
-                    val currentSettings = settingsRepository.cachedSettings
-                    val prevLine = LiveCaptionState.lastCommittedLine()
+                override fun onDisconnected(code: Int, reason: String) {
+                    if (LiveCaptionState.isRunning.value && code != 1000) {
+                        val detail = if (reason.isNotBlank()) "WS $code: $reason" else "WS closed ($code)"
+                        scheduleReconnect(isGoAway = false, lastError = detail)
+                    }
+                }
 
-                    inFlightRequests.incrementAndGet()
-                    LiveCaptionState.setStatus(CaptionStatus.TRANSLATING)
-                    try {
-                        val result = GeminiCaptionClient.streamTranscribeOrTranslate(
-                            wavBytes = chunk.wavBytes,
-                            apiKey = currentSettings.geminiApiKey,
-                            baseUrl = currentSettings.geminiBaseUrl,
-                            model = currentSettings.geminiModel,
-                            outputMode = currentSettings.captionOutputMode,
-                            previousLine = prevLine,
-                            onPartialText = { partial ->
-                                if (LiveCaptionState.isRunning.value) {
-                                    LiveCaptionState.updateStreamingLine(chunk.seqId, partial)
-                                }
-                            }
-                        )
-                        result.onSuccess { finalText ->
-                            LiveCaptionState.commitStreamingLine(chunk.seqId, finalText)
-                        }.onFailure { err ->
-                            val msg = err.message ?: "Caption error"
-                            LiveCaptionState.setErrorForSequence(chunk.seqId, msg)
-                        }
-                    } finally {
-                        val remaining = inFlightRequests.decrementAndGet().coerceAtLeast(0)
-                        if (remaining == 0 &&
-                            LiveCaptionState.isRunning.value &&
-                            LiveCaptionState.status.value != CaptionStatus.ERROR
-                        ) {
-                            LiveCaptionState.setStatus(CaptionStatus.LISTENING)
+                override fun onFailure(errorMessage: String) {
+                    if (LiveCaptionState.isRunning.value) {
+                        // Do not endlessly retry hard auth/config errors (400/401/403/404)
+                        val isFatalConfigError = errorMessage.startsWith("400:") ||
+                            errorMessage.startsWith("401:") ||
+                            errorMessage.startsWith("403:") ||
+                            errorMessage.startsWith("404:")
+                        if (isFatalConfigError) {
+                            LiveCaptionState.setError(errorMessage)
+                        } else {
+                            scheduleReconnect(isGoAway = false, lastError = errorMessage)
                         }
                     }
                 }
             }
-            networkJobs.add(worker)
+        )
+        activeSession = session
+    }
+
+    private fun scheduleReconnect(isGoAway: Boolean, lastError: String) {
+        if (!LiveCaptionState.isRunning.value) return
+        if (reconnectJob?.isActive == true) return
+
+        val attempt = if (isGoAway) 1 else reconnectAttempts.incrementAndGet()
+        if (!isGoAway && attempt > MAX_RECONNECT_RETRIES) {
+            LiveCaptionState.setError(lastError.ifBlank { "Live API disconnected" })
+            return
         }
 
-        // Dedicated non-blocking 16kHz AudioRecord producer with 250ms rolling overlap + 250ms pause VAD flush
+        LiveCaptionState.setStatus(CaptionStatus.RECONNECTING)
+        val backoffMs = if (isGoAway) 500L else (1000L * (1L shl (attempt - 1).coerceAtMost(3))).coerceAtMost(8000L)
+
+        reconnectJob = serviceScope.launch {
+            delay(backoffMs)
+            if (!isActive || !LiveCaptionState.isRunning.value) return@launch
+            settingsRepository.getLatestSettings()
+            connectWebSocketSession()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLiveStreaming(useMediaProjection: Boolean, resultCode: Int, resultData: Intent?) {
+        captureJob?.cancel()
+        captureJob = null
+        closeActiveSession()
+        releaseAudioResources()
+        reconnectAttempts.set(0)
+
+        LiveCaptionState.setRunning(true)
+        overlayController.show(onCloseClick = { stopCaptioning() })
+
         captureJob = serviceScope.launch {
             try {
+                // Always load latest persisted settings from DataStore before connecting
                 settingsRepository.getLatestSettings()
+                connectWebSocketSession()
 
                 val minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
@@ -272,108 +300,39 @@ class LiveCaptionService : Service() {
 
                 audioRecord = record
                 record.startRecording()
-                LiveCaptionState.setStatus(CaptionStatus.LISTENING)
 
-                // 50ms read frames at 16kHz (800 samples)
-                val readFrame = ShortArray(READ_FRAME_SAMPLES)
-                val preRollFrame = ShortArray(READ_FRAME_SAMPLES)
-                var preRollSize = 0
-
-                // 250ms rolling overlap buffer from the end of the previous chunk
-                val overlapTail = ShortArray(OVERLAP_SAMPLES)
-                var overlapTailSize = 0
-                var lastChunkFlushMs = 0L
+                // Continuous 120ms PCM frames (1920 samples = 3840 bytes at 16kHz 16-bit Mono)
+                val frameBuffer = ShortArray(FRAME_SAMPLES)
+                var lastVoiceMs = System.currentTimeMillis()
+                var lastKeepAliveSendMs = 0L
 
                 while (isActive && LiveCaptionState.isRunning.value) {
-                    val maxChunkSec = settingsRepository.cachedSettings.captionChunkSeconds.coerceIn(1.0f, 4.0f)
-                    val maxSamples = (SAMPLE_RATE * maxChunkSec).toInt()
-                    val chunkBuffer = ShortArray(maxSamples)
+                    val read = record.read(frameBuffer, 0, frameBuffer.size)
+                    if (read < 0) break
+                    if (read == 0) continue
 
-                    var collected = 0
-                    var hasSpeech = false
-                    var speechSamples = 0
-                    var trailingSilenceSamples = 0
-
-                    while (collected < maxSamples && isActive && LiveCaptionState.isRunning.value) {
-                        val toRead = minOf(readFrame.size, maxSamples - collected)
-                        val read = record.read(readFrame, 0, toRead)
-                        if (read < 0) break
-                        if (read == 0) continue
-
-                        val frameRms = GeminiCaptionClient.computeRms(readFrame, read)
-                        val framePeak = GeminiCaptionClient.computePeak(readFrame, read)
-                        val frameHasSpeech = frameRms >= SILENCE_RMS_THRESHOLD || framePeak >= SILENCE_PEAK_THRESHOLD
-
-                        if (!hasSpeech) {
-                            if (frameHasSpeech) {
-                                hasSpeech = true
-                                if (preRollSize > 0) {
-                                    val copyPre = minOf(preRollSize, maxSamples - collected)
-                                    System.arraycopy(preRollFrame, 0, chunkBuffer, collected, copyPre)
-                                    collected += copyPre
-                                    preRollSize = 0
-                                }
-                                val copyNow = minOf(read, maxSamples - collected)
-                                System.arraycopy(readFrame, 0, chunkBuffer, collected, copyNow)
-                                collected += copyNow
-                                speechSamples += copyNow
-                                trailingSilenceSamples = 0
-                            } else {
-                                System.arraycopy(readFrame, 0, preRollFrame, 0, read)
-                                preRollSize = read
-                            }
-                        } else {
-                            val copyNow = minOf(read, maxSamples - collected)
-                            System.arraycopy(readFrame, 0, chunkBuffer, collected, copyNow)
-                            collected += copyNow
-
-                            if (frameHasSpeech) {
-                                speechSamples += copyNow
-                                trailingSilenceSamples = 0
-                            } else {
-                                trailingSilenceSamples += copyNow
-                            }
-
-                            // Pause-triggered early flush: >= 0.9s speech followed by ~250ms silence
-                            if (speechSamples >= MIN_SPEECH_BEFORE_FLUSH_SAMPLES &&
-                                trailingSilenceSamples >= PAUSE_FLUSH_SILENCE_SAMPLES
-                            ) {
-                                break
-                            }
-                        }
-                    }
-
-                    if (!isActive || !LiveCaptionState.isRunning.value || !hasSpeech || collected < MIN_VALID_CHUNK_SAMPLES) {
+                    val session = activeSession
+                    if (session == null || !session.isReady) {
                         continue
                     }
 
                     val nowMs = System.currentTimeMillis()
-                    val useOverlap = overlapTailSize > 0 && (nowMs - lastChunkFlushMs) <= OVERLAP_CONTINUITY_WINDOW_MS
-                    val finalSamples = if (useOverlap) {
-                        val combined = ShortArray(overlapTailSize + collected)
-                        System.arraycopy(overlapTail, 0, combined, 0, overlapTailSize)
-                        System.arraycopy(chunkBuffer, 0, combined, overlapTailSize, collected)
-                        combined
-                    } else {
-                        chunkBuffer.copyOf(collected)
+                    val rms = GeminiCaptionClient.computeRms(frameBuffer, read)
+                    val peak = GeminiCaptionClient.computePeak(frameBuffer, read)
+                    val hasVoice = rms >= SILENCE_RMS_THRESHOLD || peak >= SILENCE_PEAK_THRESHOLD
+
+                    if (hasVoice) {
+                        lastVoiceMs = nowMs
                     }
 
-                    // Save last 250ms of current chunk as rolling overlap for next chunk
-                    val tailCount = minOf(collected, OVERLAP_SAMPLES)
-                    System.arraycopy(chunkBuffer, collected - tailCount, overlapTail, 0, tailCount)
-                    overlapTailSize = tailCount
-                    lastChunkFlushMs = nowMs
+                    val isActiveSpeechWindow = (nowMs - lastVoiceMs) <= TRAILING_SILENCE_STREAM_MS
+                    val needsKeepAlive = (nowMs - lastKeepAliveSendMs) >= SILENCE_KEEPALIVE_INTERVAL_MS
 
-                    // Encode directly at 16kHz 16-bit Mono PCM WAV for crisp consonant clarity
-                    val pcmBytes = GeminiCaptionClient.shortsToLittleEndianBytes(finalSamples, finalSamples.size)
-                    val wavBytes = GeminiCaptionClient.encodePcm16MonoToWav(pcmBytes, SAMPLE_RATE)
-
-                    val payload = AudioChunkPayload(
-                        seqId = chunkSeqCounter.incrementAndGet(),
-                        createdAtMs = nowMs,
-                        wavBytes = wavBytes
-                    )
-                    channel.trySend(payload)
+                    if (isActiveSpeechWindow || needsKeepAlive) {
+                        val pcmBytes = GeminiCaptionClient.shortsToLittleEndianBytes(frameBuffer, read)
+                        session.sendPcmFrame(pcmBytes)
+                        lastKeepAliveSendMs = nowMs
+                    }
                 }
             } catch (t: Throwable) {
                 val msg = t.message ?: "Audio capture error"
@@ -396,7 +355,9 @@ class LiveCaptionService : Service() {
     }
 
     private fun stopCaptioning() {
-        cancelWorkers()
+        captureJob?.cancel()
+        captureJob = null
+        closeActiveSession()
         releaseAudioResources()
         overlayController.hide()
         LiveCaptionState.reset()
@@ -407,7 +368,8 @@ class LiveCaptionService : Service() {
     }
 
     override fun onDestroy() {
-        cancelWorkers()
+        captureJob?.cancel()
+        closeActiveSession()
         releaseAudioResources()
         overlayController.hide()
         LiveCaptionState.reset()
@@ -426,17 +388,12 @@ class LiveCaptionService : Service() {
         private const val NOTIFICATION_ID = 4207
 
         private const val SAMPLE_RATE = 16000
-        private const val READ_FRAME_SAMPLES = 800 // 50ms at 16kHz
-        private const val OVERLAP_SAMPLES = 4000 // 250ms rolling audio overlap at 16kHz
-        private const val OVERLAP_CONTINUITY_WINDOW_MS = 1500L
-        private const val MIN_SPEECH_BEFORE_FLUSH_SAMPLES = 14400 // 0.9s at 16kHz
-        private const val PAUSE_FLUSH_SILENCE_SAMPLES = 4000 // 250ms at 16kHz
-        private const val MIN_VALID_CHUNK_SAMPLES = 4000 // 0.25s minimum valid audio
+        private const val FRAME_SAMPLES = 1920 // 120ms raw PCM frame (3840 bytes)
+        private const val TRAILING_SILENCE_STREAM_MS = 2500L
+        private const val SILENCE_KEEPALIVE_INTERVAL_MS = 25_000L
+        private const val MAX_RECONNECT_RETRIES = 5
 
-        private const val MAX_CONCURRENT_REQUESTS = 2
-        private const val MAX_QUEUED_CHUNK_AGE_MS = 2500L
-
-        private const val SILENCE_RMS_THRESHOLD = 160.0
-        private const val SILENCE_PEAK_THRESHOLD = 600
+        private const val SILENCE_RMS_THRESHOLD = 140.0
+        private const val SILENCE_PEAK_THRESHOLD = 520
     }
 }
