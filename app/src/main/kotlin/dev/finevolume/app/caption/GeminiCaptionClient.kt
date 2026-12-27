@@ -2,39 +2,81 @@ package dev.finevolume.app.caption
 
 import android.util.Base64
 import dev.finevolume.app.data.CaptionOutputMode
-import okhttp3.ConnectionPool
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
+import java.net.URLEncoder
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.sqrt
+
+interface LiveSessionCallbacks {
+    fun onSetupComplete()
+    fun onTranscriptDelta(text: String)
+    fun onTurnComplete()
+    fun onGoAway(reason: String)
+    fun onDisconnected(code: Int, reason: String)
+    fun onFailure(errorMessage: String)
+}
+
+class LiveSessionHandle(
+    private val webSocket: WebSocket,
+    private val readyFlag: AtomicBoolean
+) {
+    val isReady: Boolean get() = readyFlag.get()
+
+    fun sendPcmFrame(pcmBytes: ByteArray): Boolean {
+        if (!readyFlag.get()) return false
+        if (webSocket.queueSize() > MAX_WS_QUEUE_BYTES) return false
+        val base64Pcm = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+        val payload = JSONObject().apply {
+            put("realtimeInput", JSONObject().apply {
+                put("audio", JSONObject().apply {
+                    put("data", base64Pcm)
+                    put("mimeType", "audio/pcm;rate=16000")
+                })
+            })
+        }
+        return webSocket.send(payload.toString())
+    }
+
+    fun close(reason: String = "Client closed") {
+        readyFlag.set(false)
+        try {
+            webSocket.close(1000, reason)
+        } catch (_: Throwable) {
+            try { webSocket.cancel() } catch (_: Throwable) {}
+        }
+    }
+
+    companion object {
+        private const val MAX_WS_QUEUE_BYTES = 128_000L
+    }
+}
 
 object GeminiCaptionClient {
 
     private const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
-    private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+    private const val DEFAULT_MODEL = "gemini-4-live-translate"
+    private const val LIVE_WS_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
     private val WHITESPACE_AND_INVISIBLE_REGEX = Regex("[\\s\\u200B-\\u200D\\uFEFF]+")
-    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-    // Models for which thinkingConfig returned HTTP 400 in this session
-    private val modelsWithoutThinkingConfig = ConcurrentHashMap.newKeySet<String>()
-
-    // Single shared OkHttpClient with HTTP/2, connection pooling, and Keep-Alive
-    private val httpClient: OkHttpClient by lazy {
+    // Single shared OkHttpClient with 20s WebSocket ping keep-alive for mobile/VPN stability
+    private val wsClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+            .pingInterval(20, TimeUnit.SECONDS)
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
@@ -47,10 +89,18 @@ object GeminiCaptionClient {
     fun sanitizeBaseUrl(raw: String): String {
         var cleaned = raw.replace(WHITESPACE_AND_INVISIBLE_REGEX, "").trim()
         if (cleaned.isEmpty()) return DEFAULT_BASE_URL
-        if (!cleaned.startsWith("http://", ignoreCase = true) && !cleaned.startsWith("https://", ignoreCase = true)) {
+        if (!cleaned.startsWith("http://", ignoreCase = true) &&
+            !cleaned.startsWith("https://", ignoreCase = true) &&
+            !cleaned.startsWith("ws://", ignoreCase = true) &&
+            !cleaned.startsWith("wss://", ignoreCase = true)
+        ) {
             cleaned = "https://$cleaned"
         }
         cleaned = cleaned.trimEnd('/')
+        val wsIdx = cleaned.indexOf("/ws/", ignoreCase = true)
+        if (wsIdx > 0) {
+            cleaned = cleaned.substring(0, wsIdx).trimEnd('/')
+        }
         while (cleaned.endsWith("/v1beta", ignoreCase = true) || cleaned.endsWith("/v1", ignoreCase = true)) {
             cleaned = cleaned.substringBeforeLast('/').trimEnd('/')
         }
@@ -67,16 +117,84 @@ object GeminiCaptionClient {
         return cleaned.ifEmpty { DEFAULT_MODEL }
     }
 
-    fun buildGenerateContentUrl(baseUrl: String, model: String): String {
+    fun buildLiveWebSocketUrl(baseUrl: String, apiKey: String): String {
         val cleanBase = sanitizeBaseUrl(baseUrl)
-        val cleanModel = sanitizeModelName(model)
-        return "$cleanBase/v1beta/models/$cleanModel:generateContent"
+        val wsBase = when {
+            cleanBase.startsWith("https://", ignoreCase = true) ->
+                "wss://" + cleanBase.substring("https://".length)
+            cleanBase.startsWith("http://", ignoreCase = true) ->
+                "ws://" + cleanBase.substring("http://".length)
+            cleanBase.startsWith("wss://", ignoreCase = true) || cleanBase.startsWith("ws://", ignoreCase = true) ->
+                cleanBase
+            else -> "wss://$cleanBase"
+        }.trimEnd('/')
+
+        val encodedKey = URLEncoder.encode(sanitizeApiKey(apiKey), "UTF-8")
+        return "$wsBase$LIVE_WS_PATH?key=$encodedKey"
     }
 
-    fun buildStreamGenerateContentUrl(baseUrl: String, model: String): String {
-        val cleanBase = sanitizeBaseUrl(baseUrl)
+    fun isLiveTranslateModel(model: String): Boolean {
+        return sanitizeModelName(model).contains("live-translate", ignoreCase = true)
+    }
+
+    fun buildSetupPayload(model: String, outputMode: CaptionOutputMode): String {
         val cleanModel = sanitizeModelName(model)
-        return "$cleanBase/v1beta/models/$cleanModel:streamGenerateContent?alt=sse"
+        val isTranslateModel = isLiveTranslateModel(cleanModel)
+
+        val setupObj = JSONObject().apply {
+            put("model", "models/$cleanModel")
+
+            if (isTranslateModel) {
+                val targetLang = when (outputMode) {
+                    CaptionOutputMode.PERSIAN -> "fa"
+                    CaptionOutputMode.ENGLISH -> "en"
+                    CaptionOutputMode.ORIGINAL -> "en"
+                }
+                // Important: Do NOT set temperature or thinkingBudget on gemini-4-live-translate
+                put("generationConfig", JSONObject().apply {
+                    put("responseModalities", JSONArray().apply { put("AUDIO") })
+                    put("translationConfig", JSONObject().apply {
+                        put("targetLanguageCode", targetLang)
+                        put("echoTargetLanguage", true)
+                    })
+                })
+                put("inputAudioTranscription", JSONObject())
+                put("outputAudioTranscription", JSONObject())
+                put("systemInstruction", JSONObject().apply {
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put(
+                                "text",
+                                "Translate spoken dialogue into natural, idiomatic everyday language. " +
+                                    "Never transliterate English words into Persian script (e.g., translate 'hardliner' as '\u062A\u0646\u062F\u0631\u0648'). " +
+                                    "Ignore background music."
+                            )
+                        })
+                    })
+                })
+            } else {
+                // Fallback for general Live models (e.g., gemini-4-live): omit translationConfig and use TEXT modality
+                put("generationConfig", JSONObject().apply {
+                    put("responseModalities", JSONArray().apply { put("TEXT") })
+                })
+                put("inputAudioTranscription", JSONObject())
+                val instruction = when (outputMode) {
+                    CaptionOutputMode.ORIGINAL ->
+                        "Transcribe spoken dialogue verbatim in its original language. Output only the subtitle text. Ignore background music."
+                    CaptionOutputMode.PERSIAN ->
+                        "Translate spoken dialogue into natural, idiomatic Persian subtitles. Never transliterate English words into Persian script. Output only the Persian subtitle. Ignore background music."
+                    CaptionOutputMode.ENGLISH ->
+                        "Translate spoken dialogue into natural English subtitles. Output only the English subtitle. Ignore background music."
+                }
+                put("systemInstruction", JSONObject().apply {
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().apply { put("text", instruction) })
+                    })
+                })
+            }
+        }
+
+        return JSONObject().apply { put("setup", setupObj) }.toString()
     }
 
     fun computeRms(samples: ShortArray, count: Int): Double {
@@ -108,44 +226,9 @@ object GeminiCaptionClient {
         return out
     }
 
-    fun encodePcm16MonoToWav(pcmData: ByteArray, sampleRate: Int = 16000): ByteArray {
-        val channels = 1
-        val bitsPerSample = 16
-        val byteRate = sampleRate * channels * bitsPerSample / 8
-        val blockAlign = channels * bitsPerSample / 8
-        val dataSize = pcmData.size
-        val chunkSize = 36 + dataSize
-
-        val out = ByteArrayOutputStream(44 + dataSize)
-        fun writeAscii(s: String) = out.write(s.toByteArray(Charsets.US_ASCII))
-        fun writeIntLE(v: Int) {
-            out.write(v and 0xFF)
-            out.write((v ushr 8) and 0xFF)
-            out.write((v ushr 16) and 0xFF)
-            out.write((v ushr 24) and 0xFF)
-        }
-        fun writeShortLE(v: Int) {
-            out.write(v and 0xFF)
-            out.write((v ushr 8) and 0xFF)
-        }
-
-        writeAscii("RIFF")
-        writeIntLE(chunkSize)
-        writeAscii("WAVE")
-        writeAscii("fmt ")
-        writeIntLE(16)
-        writeShortLE(1)
-        writeShortLE(channels)
-        writeIntLE(sampleRate)
-        writeIntLE(byteRate)
-        writeShortLE(blockAlign)
-        writeShortLE(bitsPerSample)
-        writeAscii("data")
-        writeIntLE(dataSize)
-        out.write(pcmData)
-        return out.toByteArray()
-    }
-
+    /**
+     * Opens a short WebSocket handshake to verify API key, Base URL, and Live model setupComplete.
+     */
     fun testConnection(
         apiKey: String,
         baseUrl: String,
@@ -156,254 +239,206 @@ object GeminiCaptionClient {
             return Result.failure(IllegalStateException("Missing Gemini API key"))
         }
 
-        val cleanModel = sanitizeModelName(model)
-        val endpoint = buildGenerateContentUrl(baseUrl, cleanModel)
+        val wsUrl = buildLiveWebSocketUrl(baseUrl, cleanKey)
+        val setupJson = buildSetupPayload(model, CaptionOutputMode.PERSIAN)
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<Result<String>?>(null)
 
-        fun buildPingBody(includeThinkingConfig: Boolean): JSONObject {
-            return JSONObject().apply {
-                put("contents", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("role", "user")
-                        put("parts", JSONArray().apply {
-                            put(JSONObject().apply { put("text", "OK") })
-                        })
-                    })
-                })
-                put("generationConfig", JSONObject().apply {
-                    put("temperature", 0.0)
-                    put("maxOutputTokens", 16)
-                    if (includeThinkingConfig) {
-                        put("thinkingConfig", JSONObject().apply {
-                            put("thinkingBudget", 0)
-                        })
+        fun finish(res: Result<String>, ws: WebSocket?) {
+            if (resultRef.compareAndSet(null, res)) {
+                try { ws?.close(1000, "Test complete") } catch (_: Throwable) {}
+                latch.countDown()
+            }
+        }
+
+        val req = Request.Builder().url(wsUrl).build()
+        val socket = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(setupJson)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleTestMessage(text, webSocket)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleTestMessage(bytes.utf8(), webSocket)
+            }
+
+            private fun handleTestMessage(raw: String, ws: WebSocket) {
+                try {
+                    val json = JSONObject(raw)
+                    if (json.has("setupComplete")) {
+                        finish(Result.success("Connected (Live API)"), ws)
+                    } else if (json.has("error")) {
+                        val msg = extractServerErrorMessage(raw)
+                        finish(Result.failure(IOException(msg.ifEmpty { "Setup error" })), ws)
                     }
-                })
+                } catch (_: Throwable) {}
             }
-        }
 
-        val useThinking = !modelsWithoutThinkingConfig.contains(cleanModel)
-        val firstAttempt = executePost(endpoint, cleanKey, buildPingBody(useThinking))
-        if (firstAttempt.isSuccess) {
-            return Result.success("Connected successfully")
-        }
-
-        val errMsg = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        if (useThinking && errMsg.startsWith("400:")) {
-            val retryAttempt = executePost(endpoint, cleanKey, buildPingBody(false))
-            if (retryAttempt.isSuccess) {
-                modelsWithoutThinkingConfig.add(cleanModel)
-                return Result.success("Connected successfully")
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                val msg = if (reason.isNotBlank()) "WS $code: $reason" else "WS closed ($code)"
+                finish(Result.failure(IOException(msg)), webSocket)
             }
-            return retryAttempt.map { "Connected successfully" }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val msg = if (reason.isNotBlank()) "WS $code: $reason" else "WS closed ($code)"
+                finish(Result.failure(IOException(msg)), webSocket)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val formatted = formatWebSocketFailure(t, response)
+                finish(Result.failure(IOException(formatted)), webSocket)
+            }
+        })
+
+        val completed = latch.await(10, TimeUnit.SECONDS)
+        if (!completed) {
+            try { socket.cancel() } catch (_: Throwable) {}
+            return Result.failure(IOException("Connection timed out waiting for Live API handshake"))
         }
 
-        return firstAttempt.map { "Connected successfully" }
+        return resultRef.get() ?: Result.failure(IOException("Connection failed"))
     }
 
     /**
-     * Streams transcription/translation via Gemini SSE endpoint (:streamGenerateContent?alt=sse),
-     * invoking [onPartialText] incrementally as tokens arrive.
+     * Opens a persistent bidirectional Gemini Live API WebSocket session.
      */
-    fun streamTranscribeOrTranslate(
-        wavBytes: ByteArray,
+    fun openLiveSession(
         apiKey: String,
         baseUrl: String,
         model: String,
         outputMode: CaptionOutputMode,
-        previousLine: String? = null,
-        onPartialText: (String) -> Unit
-    ): Result<String> {
+        callbacks: LiveSessionCallbacks
+    ): LiveSessionHandle {
         val cleanKey = sanitizeApiKey(apiKey)
-        if (cleanKey.isEmpty()) {
-            return Result.failure(IllegalStateException("Missing Gemini API key"))
-        }
-
         val cleanModel = sanitizeModelName(model)
-        val endpoint = buildStreamGenerateContentUrl(baseUrl, cleanModel)
+        val isTranslateModel = isLiveTranslateModel(cleanModel)
+        val wsUrl = buildLiveWebSocketUrl(baseUrl, cleanKey)
+        val setupJson = buildSetupPayload(cleanModel, outputMode)
+        val readyFlag = AtomicBoolean(false)
 
-        val basePrompt = when (outputMode) {
-            CaptionOutputMode.ORIGINAL ->
-                "Ignore background music/noise. Transcribe ONLY clear spoken dialogue verbatim in its original language. Never invent greetings, filler words, or guesses if audio is unclear or cut off; return an empty string instead. Do not repeat words already transcribed in the previous context."
-            CaptionOutputMode.PERSIAN ->
-                "Ignore background music/noise. Translate ONLY clear spoken dialogue into natural Persian. Never invent greetings, filler words, or guesses if audio is unclear or cut off; return an empty string instead. Do not repeat words already translated in the previous context."
-            CaptionOutputMode.ENGLISH ->
-                "Ignore background music/noise. Translate ONLY clear spoken dialogue into natural English. Never invent greetings, filler words, or guesses if audio is unclear or cut off; return an empty string instead. Do not repeat words already translated in the previous context."
-        }
-
-        val prompt = if (!previousLine.isNullOrBlank()) {
-            "$basePrompt\nPrevious line: ${previousLine.trim()}"
-        } else {
-            basePrompt
-        }
-
-        val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-
-        fun buildAudioBody(includeThinkingConfig: Boolean): JSONObject {
-            return JSONObject().apply {
-                put("contents", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("role", "user")
-                        put("parts", JSONArray().apply {
-                            put(JSONObject().apply { put("text", prompt) })
-                            put(JSONObject().apply {
-                                put("inline_data", JSONObject().apply {
-                                    put("mime_type", "audio/wav")
-                                    put("data", base64Audio)
-                                })
-                            })
-                        })
-                    })
-                })
-                put("generationConfig", JSONObject().apply {
-                    put("temperature", 0.0)
-                    put("maxOutputTokens", 64)
-                    if (includeThinkingConfig) {
-                        put("thinkingConfig", JSONObject().apply {
-                            put("thinkingBudget", 0)
-                        })
-                    }
-                })
+        val req = Request.Builder().url(wsUrl).build()
+        val socket = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(setupJson)
             }
-        }
 
-        val useThinking = !modelsWithoutThinkingConfig.contains(cleanModel)
-        val firstAttempt = executeSseStream(endpoint, cleanKey, buildAudioBody(useThinking), onPartialText)
-        if (firstAttempt.isSuccess) {
-            return firstAttempt
-        }
-
-        val errMsg = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        if (useThinking && errMsg.startsWith("400:")) {
-            val retryAttempt = executeSseStream(endpoint, cleanKey, buildAudioBody(false), onPartialText)
-            if (retryAttempt.isSuccess) {
-                modelsWithoutThinkingConfig.add(cleanModel)
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                parseLiveServerMessage(text, isTranslateModel, outputMode, readyFlag, callbacks)
             }
-            return retryAttempt
-        }
 
-        return firstAttempt
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                parseLiveServerMessage(bytes.utf8(), isTranslateModel, outputMode, readyFlag, callbacks)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                readyFlag.set(false)
+                try { webSocket.close(code, reason) } catch (_: Throwable) {}
+                callbacks.onDisconnected(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                readyFlag.set(false)
+                callbacks.onDisconnected(code, reason)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                readyFlag.set(false)
+                callbacks.onFailure(formatWebSocketFailure(t, response))
+            }
+        })
+
+        return LiveSessionHandle(socket, readyFlag)
     }
 
-    private fun executeSseStream(
-        endpoint: String,
-        cleanApiKey: String,
-        requestBody: JSONObject,
-        onPartialText: (String) -> Unit
-    ): Result<String> {
-        return try {
-            val req = Request.Builder()
-                .url(endpoint)
-                .header("Accept", "text/event-stream")
-                .header("x-goog-api-key", cleanApiKey)
-                .header("Connection", "keep-alive")
-                .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
+    private fun parseLiveServerMessage(
+        rawJson: String,
+        isTranslateModel: Boolean,
+        outputMode: CaptionOutputMode,
+        readyFlag: AtomicBoolean,
+        callbacks: LiveSessionCallbacks
+    ) {
+        if (rawJson.isBlank()) return
+        try {
+            val json = JSONObject(rawJson)
 
-            httpClient.newCall(req).execute().use { response ->
-                val code = response.code
-                if (!response.isSuccessful) {
-                    val errBody = response.body?.string().orEmpty()
-                    val serverError = extractServerErrorMessage(errBody)
-                    val formatted = if (serverError.isNotEmpty()) {
-                        "$code: $serverError"
-                    } else {
-                        "$code: ${response.message.ifBlank { "Request failed" }}"
-                    }
-                    return Result.failure(IOException(formatted))
+            if (json.has("setupComplete")) {
+                if (readyFlag.compareAndSet(false, true)) {
+                    callbacks.onSetupComplete()
                 }
+                return
+            }
 
-                val source = response.body?.source() ?: return Result.success("")
-                val accumulated = StringBuilder()
-                val nonSseFallback = StringBuilder()
-                var sawSseData = false
+            if (json.has("goAway")) {
+                val goAway = json.optJSONObject("goAway")
+                val timeLeft = goAway?.optString("timeLeft", "").orEmpty()
+                readyFlag.set(false)
+                callbacks.onGoAway(if (timeLeft.isNotEmpty()) "goAway ($timeLeft)" else "goAway")
+                return
+            }
 
-                while (true) {
-                    val line = source.readUtf8Line() ?: break
-                    val trimmedLine = line.trim()
-                    if (trimmedLine.isEmpty() || trimmedLine.startsWith(":")) continue
+            val serverContent = json.optJSONObject("serverContent") ?: return
 
-                    if (trimmedLine.startsWith("data:")) {
-                        sawSseData = true
-                        val payload = trimmedLine.removePrefix("data:").trim()
-                        if (payload.isEmpty() || payload == "[DONE]") continue
-
-                        val delta = parseCandidateText(payload)
-                        if (delta.isNotEmpty()) {
-                            accumulated.append(delta)
-                            val cleaned = cleanSubtitleText(accumulated.toString())
-                            if (cleaned.isNotEmpty()) {
-                                onPartialText(cleaned)
-                            }
-                        }
-                    } else if (!sawSseData) {
-                        nonSseFallback.append(trimmedLine)
-                    }
+            if (outputMode == CaptionOutputMode.ORIGINAL) {
+                val inputTranscript = serverContent
+                    .optJSONObject("inputTranscription")
+                    ?.optString("text", "")
+                    .orEmpty()
+                if (inputTranscript.isNotEmpty()) {
+                    callbacks.onTranscriptDelta(inputTranscript)
                 }
-
-                // Fallback in case a custom HTTP proxy stripped SSE framing and returned plain JSON
-                if (!sawSseData && nonSseFallback.isNotEmpty()) {
-                    val parsed = parseCandidateText(nonSseFallback.toString())
-                    if (parsed.isNotEmpty()) {
-                        accumulated.append(parsed)
-                        val cleaned = cleanSubtitleText(accumulated.toString())
-                        if (cleaned.isNotEmpty()) {
-                            onPartialText(cleaned)
+            } else if (isTranslateModel) {
+                // gemini-4-live-translate: read incremental text from outputTranscription; ignore audio blobs
+                val outputTranscript = serverContent
+                    .optJSONObject("outputTranscription")
+                    ?.optString("text", "")
+                    .orEmpty()
+                if (outputTranscript.isNotEmpty()) {
+                    callbacks.onTranscriptDelta(outputTranscript)
+                }
+            } else {
+                // General Live model (TEXT mode): read modelTurn.parts[].text
+                val parts = serverContent
+                    .optJSONObject("modelTurn")
+                    ?.optJSONArray("parts")
+                if (parts != null) {
+                    val sb = StringBuilder()
+                    for (i in 0 until parts.length()) {
+                        val partObj = parts.optJSONObject(i) ?: continue
+                        if (partObj.optBoolean("thought", false)) continue
+                        val partText = partObj.optString("text", "")
+                        if (partText.isNotEmpty()) {
+                            sb.append(partText)
                         }
                     }
-                }
-
-                Result.success(cleanSubtitleText(accumulated.toString()))
-            }
-        } catch (e: IOException) {
-            val detail = e.message?.takeIf { it.isNotBlank() } ?: "Network error"
-            Result.failure(IOException(detail))
-        } catch (t: Throwable) {
-            val detail = t.message?.takeIf { it.isNotBlank() } ?: "Unexpected error"
-            Result.failure(IOException(detail))
-        }
-    }
-
-    private fun executePost(
-        endpoint: String,
-        cleanApiKey: String,
-        requestBody: JSONObject
-    ): Result<String> {
-        return try {
-            val req = Request.Builder()
-                .url(endpoint)
-                .header("x-goog-api-key", cleanApiKey)
-                .header("Connection", "keep-alive")
-                .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-
-            httpClient.newCall(req).execute().use { response ->
-                val code = response.code
-                val body = response.body?.string().orEmpty()
-
-                if (!response.isSuccessful) {
-                    val serverError = extractServerErrorMessage(body)
-                    val formatted = if (serverError.isNotEmpty()) {
-                        "$code: $serverError"
-                    } else {
-                        "$code: ${response.message.ifBlank { "Request failed" }}"
+                    if (sb.isNotEmpty()) {
+                        callbacks.onTranscriptDelta(sb.toString())
                     }
-                    return Result.failure(IOException(formatted))
                 }
-
-                Result.success(parseCandidateText(body))
             }
-        } catch (e: IOException) {
-            val detail = e.message?.takeIf { it.isNotBlank() } ?: "Network error"
-            Result.failure(IOException(detail))
-        } catch (t: Throwable) {
-            val detail = t.message?.takeIf { it.isNotBlank() } ?: "Unexpected error"
-            Result.failure(IOException(detail))
-        }
+
+            if (serverContent.optBoolean("turnComplete", false) ||
+                serverContent.optBoolean("generationComplete", false)
+            ) {
+                callbacks.onTurnComplete()
+            }
+        } catch (_: Throwable) {}
     }
 
-    private fun cleanSubtitleText(raw: String): String {
-        val cleaned = raw.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
-        return if (cleaned == "\"\"" || cleaned == "''" || cleaned == "...") "" else cleaned
+    private fun formatWebSocketFailure(t: Throwable, response: Response?): String {
+        if (response != null) {
+            val code = response.code
+            val errBody = try { response.body?.string().orEmpty() } catch (_: Throwable) { "" }
+            val serverError = extractServerErrorMessage(errBody)
+            return if (serverError.isNotEmpty()) {
+                "$code: $serverError"
+            } else {
+                "$code: ${response.message.ifBlank { t.message ?: "WebSocket connection failed" }}"
+            }
+        }
+        return t.message?.takeIf { it.isNotBlank() } ?: "WebSocket network error"
     }
 
     private fun extractServerErrorMessage(errorBody: String): String {
@@ -428,45 +463,5 @@ object GeminiCaptionClient {
             .replace(Regex("\\s+"), " ")
             .trim()
         return singleLine.take(120)
-    }
-
-    private fun parseCandidateText(responseBody: String): String {
-        val trimmed = responseBody.trim()
-        if (trimmed.isEmpty()) return ""
-        return try {
-            if (trimmed.startsWith("[")) {
-                val arr = JSONArray(trimmed)
-                buildString {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        append(extractTextFromResponseObject(obj))
-                    }
-                }
-            } else {
-                extractTextFromResponseObject(JSONObject(trimmed))
-            }
-        } catch (_: Throwable) {
-            ""
-        }
-    }
-
-    private fun extractTextFromResponseObject(json: JSONObject): String {
-        val candidates = json.optJSONArray("candidates") ?: return ""
-        if (candidates.length() == 0) return ""
-
-        val firstCandidate = candidates.optJSONObject(0) ?: return ""
-        val content = firstCandidate.optJSONObject("content") ?: return ""
-        val parts = content.optJSONArray("parts") ?: return ""
-
-        return buildString {
-            for (i in 0 until parts.length()) {
-                val partObj = parts.optJSONObject(i) ?: continue
-                if (partObj.optBoolean("thought", false)) continue
-                val partText = partObj.optString("text", "")
-                if (partText.isNotEmpty()) {
-                    append(partText)
-                }
-            }
-        }
     }
 }
