@@ -98,21 +98,6 @@ object GeminiCaptionClient {
         return peak
     }
 
-    /**
-     * Clean 2:1 downsample (averaging adjacent samples) from 16kHz to 8kHz Mono PCM,
-     * cutting upload payload size in half while preserving speech intelligibility.
-     */
-    fun downsample16kTo8k(samples16k: ShortArray, count: Int): ShortArray {
-        val outLen = count / 2
-        val out = ShortArray(outLen)
-        for (i in 0 until outLen) {
-            val s1 = samples16k[i * 2].toInt()
-            val s2 = samples16k[i * 2 + 1].toInt()
-            out[i] = ((s1 + s2) / 2).toShort()
-        }
-        return out
-    }
-
     fun shortsToLittleEndianBytes(samples: ShortArray, count: Int): ByteArray {
         val out = ByteArray(count * 2)
         for (i in 0 until count) {
@@ -123,7 +108,7 @@ object GeminiCaptionClient {
         return out
     }
 
-    fun encodePcm16MonoToWav(pcmData: ByteArray, sampleRate: Int = 8000): ByteArray {
+    fun encodePcm16MonoToWav(pcmData: ByteArray, sampleRate: Int = 16000): ByteArray {
         val channels = 1
         val bitsPerSample = 16
         val byteRate = sampleRate * channels * bitsPerSample / 8
@@ -225,6 +210,7 @@ object GeminiCaptionClient {
         baseUrl: String,
         model: String,
         outputMode: CaptionOutputMode,
+        previousLine: String? = null,
         onPartialText: (String) -> Unit
     ): Result<String> {
         val cleanKey = sanitizeApiKey(apiKey)
@@ -235,14 +221,19 @@ object GeminiCaptionClient {
         val cleanModel = sanitizeModelName(model)
         val endpoint = buildStreamGenerateContentUrl(baseUrl, cleanModel)
 
-        // Ultra-minimal 1-sentence prompt to minimize input tokens and prevent commentary
-        val prompt = when (outputMode) {
+        val basePrompt = when (outputMode) {
             CaptionOutputMode.ORIGINAL ->
-                "Transcribe speech verbatim only; return empty if silent or music."
+                "Ignore background music/noise. Transcribe ONLY clear spoken dialogue verbatim in its original language. Never invent greetings, filler words, or guesses if audio is unclear or cut off; return an empty string instead. Do not repeat words already transcribed in the previous context."
             CaptionOutputMode.PERSIAN ->
-                "Translate speech to natural Persian subtitle only; return empty if silent or music."
+                "Ignore background music/noise. Translate ONLY clear spoken dialogue into natural Persian. Never invent greetings, filler words, or guesses if audio is unclear or cut off; return an empty string instead. Do not repeat words already translated in the previous context."
             CaptionOutputMode.ENGLISH ->
-                "Translate speech to natural English subtitle only; return empty if silent or music."
+                "Ignore background music/noise. Translate ONLY clear spoken dialogue into natural English. Never invent greetings, filler words, or guesses if audio is unclear or cut off; return an empty string instead. Do not repeat words already translated in the previous context."
+        }
+
+        val prompt = if (!previousLine.isNullOrBlank()) {
+            "$basePrompt\nPrevious line: ${previousLine.trim()}"
+        } else {
+            basePrompt
         }
 
         val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
@@ -265,7 +256,7 @@ object GeminiCaptionClient {
                 })
                 put("generationConfig", JSONObject().apply {
                     put("temperature", 0.0)
-                    put("maxOutputTokens", 96)
+                    put("maxOutputTokens", 64)
                     if (includeThinkingConfig) {
                         put("thinkingConfig", JSONObject().apply {
                             put("thinkingBudget", 0)
