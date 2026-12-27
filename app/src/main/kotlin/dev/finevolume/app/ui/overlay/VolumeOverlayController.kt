@@ -53,13 +53,15 @@ class VolumeOverlayController @Inject constructor(
 
     private val _volumeLevel = MutableStateFlow(0f)
     private val _volumeKeyEventTick = MutableStateFlow(0L)
+    private val _collapsedVisible = MutableStateFlow(false)
+    private val _expandedVisible = MutableStateFlow(false)
     private val _isVisible = MutableStateFlow(false)
     private val _isExpanded = MutableStateFlow(false)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var hideJob: Job? = null
-    private var dismissCollapsedHandler: (() -> Unit)? = null
-    private var dismissExpandedHandler: (() -> Unit)? = null
+    private var expandedHideJob: Job? = null
+    private var collapsedRemoveJob: Job? = null
+    private var expandedRemoveJob: Job? = null
     private var pendingSettingsOpen = false
     private var pendingSystemSoundSettingsOpen = false
 
@@ -82,8 +84,9 @@ class VolumeOverlayController @Inject constructor(
         scope.launch {
             settingsRepository.settings.collect { settings ->
                 if (!settings.isEnabled) {
-                    detachCollapsedView()
-                    dismissExpandedInternal()
+                    cancelExitJobs()
+                    detachCollapsedViewImmediate()
+                    dismissExpandedImmediate()
                     _isVisible.value = false
                     _isExpanded.value = false
                 }
@@ -97,18 +100,24 @@ class VolumeOverlayController @Inject constructor(
     }
 
     fun detachContext() {
-        hideJob?.cancel()
-        hideJob = null
-        dismissCollapsedHandler = null
-        dismissExpandedHandler = null
+        cancelExitJobs()
+        expandedHideJob?.cancel()
+        expandedHideJob = null
         appVolumeManager.stopObserving()
-        detachCollapsedView()
-        dismissExpandedInternal()
+        detachCollapsedViewImmediate()
+        dismissExpandedImmediate()
         this.serviceContext = null
         this.windowManager = null
         this.onVolumeChange = null
         this.onSettingsClick = null
         this.onMuteClick = null
+    }
+
+    private fun cancelExitJobs() {
+        collapsedRemoveJob?.cancel()
+        collapsedRemoveJob = null
+        expandedRemoveJob?.cancel()
+        expandedRemoveJob = null
     }
 
     fun show(volume: Float) {
@@ -119,35 +128,60 @@ class VolumeOverlayController @Inject constructor(
         _volumeKeyEventTick.value = _volumeKeyEventTick.value + 1L
 
         if (_isExpanded.value) {
+            // Cancel mid-exit removal if user presses a volume key while expanded panel is fading out
+            expandedRemoveJob?.cancel()
+            expandedRemoveJob = null
+            _expandedVisible.value = true
             resetExpandedHideTimer()
             return
         }
 
         scope.launch {
-            if (!_isVisible.value) {
+            // If mid-exit animation, cancel view removal and smoothly slide back in
+            collapsedRemoveJob?.cancel()
+            collapsedRemoveJob = null
+
+            if (collapsedView == null) {
                 _isVisible.value = true
                 attachCollapsedView()
+            } else {
+                _isVisible.value = true
+                _collapsedVisible.value = true
             }
         }
     }
 
-    private fun resetExpandedHideTimer() {
-        hideJob?.cancel()
-        hideJob = scope.launch {
-            delay(10000L)
-            hide()
+    private fun requestCollapsedDismiss() {
+        if (collapsedView == null) return
+        if (collapsedRemoveJob?.isActive == true) return
+        _collapsedVisible.value = false
+        collapsedRemoveJob = scope.launch {
+            delay(EXIT_ANIM_MS)
+            detachCollapsedViewImmediate()
+            _isVisible.value = false
+            collapsedRemoveJob = null
         }
     }
 
-    private suspend fun hide() {
-        withContext(Dispatchers.Main) {
-            if (_isExpanded.value) {
-                dismissExpandedHandler?.invoke() ?: dismissExpandedInternal()
-            } else {
-                dismissCollapsedHandler?.invoke() ?: run {
-                    detachCollapsedView()
-                    _isVisible.value = false
-                }
+    private fun requestExpandedDismiss() {
+        if (expandedView == null) return
+        if (expandedRemoveJob?.isActive == true) return
+        expandedHideJob?.cancel()
+        expandedHideJob = null
+        _expandedVisible.value = false
+        expandedRemoveJob = scope.launch {
+            delay(EXIT_ANIM_MS)
+            dismissExpandedImmediate()
+            expandedRemoveJob = null
+        }
+    }
+
+    private fun resetExpandedHideTimer() {
+        expandedHideJob?.cancel()
+        expandedHideJob = scope.launch {
+            delay(10000L)
+            withContext(Dispatchers.Main) {
+                requestExpandedDismiss()
             }
         }
     }
@@ -157,7 +191,7 @@ class VolumeOverlayController @Inject constructor(
     fun dismissExpanded() {
         scope.launch {
             if (_isExpanded.value) {
-                dismissExpandedHandler?.invoke() ?: dismissExpandedInternal()
+                requestExpandedDismiss()
             }
         }
     }
@@ -165,11 +199,13 @@ class VolumeOverlayController @Inject constructor(
     private fun expandDialog() {
         if (!settingsRepository.cachedSettings.isEnabled) return
         if (_isExpanded.value) return
+        collapsedRemoveJob?.cancel()
+        collapsedRemoveJob = null
         _isExpanded.value = true
         resetExpandedHideTimer()
 
         scope.launch {
-            detachCollapsedView()
+            detachCollapsedViewImmediate()
             _isVisible.value = false
             attachExpandedView()
         }
@@ -191,8 +227,9 @@ class VolumeOverlayController @Inject constructor(
         try {
             ensureLifecycleResumed()
             val ctx = serviceContext!!
+            _collapsedVisible.value = false
 
-            collapsedView = ComposeView(ctx).apply {
+            val view = ComposeView(ctx).apply {
                 setBackgroundColor(Color.TRANSPARENT)
                 elevation = 0f
                 setViewTreeLifecycleOwner(this@VolumeOverlayController)
@@ -201,12 +238,7 @@ class VolumeOverlayController @Inject constructor(
 
                 setOnTouchListener { _, event ->
                     if (event.action == MotionEvent.ACTION_OUTSIDE) {
-                        scope.launch {
-                            dismissCollapsedHandler?.invoke() ?: run {
-                                detachCollapsedView()
-                                _isVisible.value = false
-                            }
-                        }
+                        requestCollapsedDismiss()
                         true
                     } else {
                         false
@@ -218,19 +250,14 @@ class VolumeOverlayController @Inject constructor(
                         val settings = settingsRepository.cachedSettings
                         MagicOsCollapsedOverlay(
                             volumeFlow = _volumeLevel,
+                            visibleFlow = _collapsedVisible,
                             keyEventTickFlow = _volumeKeyEventTick,
                             onVolumeChange = { v ->
                                 _volumeLevel.value = v
                                 onVolumeChange?.invoke(v)
                             },
                             onExpandClick = { expandDialog() },
-                            onDismissed = {
-                                detachCollapsedView()
-                                _isVisible.value = false
-                            },
-                            onRegisterDismissHandler = { handler ->
-                                dismissCollapsedHandler = handler
-                            },
+                            onRequestDismiss = { requestCollapsedDismiss() },
                             resolution = settings.mediaResolution,
                             hapticLevel = settings.hapticLevel,
                             hapticFeedbackManager = hapticFeedbackManager
@@ -240,8 +267,10 @@ class VolumeOverlayController @Inject constructor(
             }
 
             val density = ctx.resources.displayMetrics.density
+            // Stable 68dp transparent container width so WindowManager never snaps during thin-bar morph
+            // FLAG_NOT_TOUCHABLE is NEVER set so thin-bar taps and drags always register
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                (68 * density).roundToInt(),
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -251,22 +280,29 @@ class VolumeOverlayController @Inject constructor(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
-                // Base 6dp edge margin; full pill adds 4dp internal padding (= 10dp total), thin bar sits at 6dp
-                x = (6 * density).roundToInt()
+                x = 0
                 y = 0
                 dimAmount = 0f
             }
 
-            windowManager?.addView(collapsedView, params)
+            collapsedView = view
+            windowManager?.addView(view, params)
+            // Flip visible to true on the next UI frame so entry slide-in + fade runs smoothly every time
+            view.post {
+                if (collapsedView === view && collapsedRemoveJob == null) {
+                    _collapsedVisible.value = true
+                }
+            }
         } catch (t: Throwable) {
             t.printStackTrace()
             collapsedView = null
-            dismissCollapsedHandler = null
+            _collapsedVisible.value = false
+            _isVisible.value = false
         }
     }
 
-    private fun detachCollapsedView() {
-        dismissCollapsedHandler = null
+    private fun detachCollapsedViewImmediate() {
+        _collapsedVisible.value = false
         collapsedView?.let {
             try {
                 windowManager?.removeView(it)
@@ -285,6 +321,7 @@ class VolumeOverlayController @Inject constructor(
             ensureLifecycleResumed()
             appVolumeManager.startObserving()
             val ctx = serviceContext!!
+            _expandedVisible.value = false
 
             val view = ComposeView(ctx).apply {
                 setBackgroundColor(Color.TRANSPARENT)
@@ -295,9 +332,7 @@ class VolumeOverlayController @Inject constructor(
 
                 setOnTouchListener { _, event ->
                     if (event.action == MotionEvent.ACTION_OUTSIDE) {
-                        scope.launch {
-                            dismissExpandedHandler?.invoke() ?: dismissExpandedInternal()
-                        }
+                        requestExpandedDismiss()
                         true
                     } else {
                         false
@@ -308,24 +343,22 @@ class VolumeOverlayController @Inject constructor(
                     MagicOsVolumeTheme {
                         MagicOsExpandedPanel(
                             volumeFlow = _volumeLevel,
+                            visibleFlow = _expandedVisible,
                             onVolumeChange = { v ->
                                 _volumeLevel.value = v
                                 onVolumeChange?.invoke(v)
                                 resetExpandedHideTimer()
                             },
-                            onClose = { dismissExpandedInternal() },
+                            onRequestClose = { requestExpandedDismiss() },
                             onSystemSoundSettingsClick = {
                                 pendingSystemSoundSettingsOpen = true
-                                dismissExpandedHandler?.invoke() ?: dismissExpandedInternal()
+                                requestExpandedDismiss()
                             },
                             onFineVolumeSettingsClick = {
                                 pendingSettingsOpen = true
-                                dismissExpandedHandler?.invoke() ?: dismissExpandedInternal()
+                                requestExpandedDismiss()
                             },
                             onInteraction = { resetExpandedHideTimer() },
-                            onRegisterDismissHandler = { handler ->
-                                dismissExpandedHandler = handler
-                            },
                             appVolumeManager = appVolumeManager,
                             settingsRepository = settingsRepository,
                             hapticFeedbackManager = hapticFeedbackManager
@@ -353,21 +386,27 @@ class VolumeOverlayController @Inject constructor(
             }
 
             windowManager?.addView(expandedView, params)
+            view.post {
+                if (expandedView === view && expandedRemoveJob == null) {
+                    _expandedVisible.value = true
+                }
+            }
         } catch (t: Throwable) {
             t.printStackTrace()
             expandedView = null
+            _expandedVisible.value = false
             _isExpanded.value = false
             _isVisible.value = false
         }
     }
 
-    private fun dismissExpandedInternal() {
-        hideJob?.cancel()
-        hideJob = null
+    private fun dismissExpandedImmediate() {
+        expandedHideJob?.cancel()
+        expandedHideJob = null
+        _expandedVisible.value = false
         appVolumeManager.stopObserving()
         val view = expandedView ?: return
         expandedView = null
-        dismissExpandedHandler = null
         try {
             windowManager?.removeView(view)
         } catch (t: Throwable) {
@@ -395,6 +434,10 @@ class VolumeOverlayController @Inject constructor(
                 t.printStackTrace()
             }
         }
+    }
+
+    companion object {
+        private const val EXIT_ANIM_MS = 220L
     }
 }
 
