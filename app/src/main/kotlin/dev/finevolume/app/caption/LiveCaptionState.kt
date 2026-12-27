@@ -19,9 +19,9 @@ data class CaptionFeed(
 ) {
     val visibleLines: List<String>
         get() = if (streamingLine.isNotEmpty()) {
-            (committedLines + streamingLine).takeLast(3)
+            (committedLines + streamingLine).takeLast(2)
         } else {
-            committedLines.takeLast(3)
+            committedLines.takeLast(2)
         }
 }
 
@@ -46,14 +46,24 @@ object LiveCaptionState {
     private val _lastSpeechTimestampMs = MutableStateFlow(0L)
     val lastSpeechTimestampMs: StateFlow<Long> = _lastSpeechTimestampMs.asStateFlow()
 
+    private val seqLock = Any()
+    @Volatile
+    private var activeDisplaySeqId: Long = 0L
+
     fun setRunning(running: Boolean) {
-        _isRunning.value = running
-        if (!running) {
-            _status.value = CaptionStatus.IDLE
+        synchronized(seqLock) {
+            activeDisplaySeqId = 0L
+            _feed.value = CaptionFeed()
+            _lines.value = emptyList()
             _errorMessage.value = null
-        } else {
-            _status.value = CaptionStatus.LISTENING
-            _lastSpeechTimestampMs.value = System.currentTimeMillis()
+            _isRunning.value = running
+            if (!running) {
+                _status.value = CaptionStatus.IDLE
+                _lastSpeechTimestampMs.value = 0L
+            } else {
+                _status.value = CaptionStatus.LISTENING
+                _lastSpeechTimestampMs.value = System.currentTimeMillis()
+            }
         }
     }
 
@@ -64,61 +74,91 @@ object LiveCaptionState {
         }
     }
 
-    fun updateStreamingLine(partialText: String) {
-        val trimmed = partialText.trim()
-        if (trimmed.isEmpty()) return
-        val current = _feed.value
-        if (current.streamingLine == trimmed) return
-        _feed.value = current.copy(streamingLine = trimmed)
-        _errorMessage.value = null
-        _lastSpeechTimestampMs.value = System.currentTimeMillis()
+    fun lastCommittedLine(): String? {
+        return _feed.value.committedLines.lastOrNull()?.takeIf { it.isNotBlank() }
     }
 
-    fun commitStreamingLine(finalText: String) {
+    fun updateStreamingLine(seqId: Long, partialText: String) {
+        val trimmed = partialText.trim()
+        if (trimmed.isEmpty()) return
+        synchronized(seqLock) {
+            if (seqId < activeDisplaySeqId) return
+            activeDisplaySeqId = seqId
+            val current = _feed.value
+            if (current.streamingLine == trimmed) return
+            _feed.value = current.copy(streamingLine = trimmed)
+            _errorMessage.value = null
+            _lastSpeechTimestampMs.value = System.currentTimeMillis()
+        }
+    }
+
+    fun commitStreamingLine(seqId: Long, finalText: String) {
         val trimmed = finalText.trim()
-        val current = _feed.value
-        if (trimmed.isEmpty()) {
+        synchronized(seqLock) {
+            if (seqId < activeDisplaySeqId) return
+            activeDisplaySeqId = seqId
+            val current = _feed.value
+            if (trimmed.isEmpty()) {
+                if (current.streamingLine.isNotEmpty()) {
+                    _feed.value = current.copy(streamingLine = "")
+                }
+                return
+            }
+            val updatedLines = (current.committedLines + trimmed).takeLast(2)
+            _feed.value = CaptionFeed(committedLines = updatedLines, streamingLine = "")
+            _lines.value = updatedLines
+            _errorMessage.value = null
+            _lastSpeechTimestampMs.value = System.currentTimeMillis()
+        }
+    }
+
+    fun clearCaptions() {
+        synchronized(seqLock) {
+            _feed.value = CaptionFeed()
+            _lines.value = emptyList()
+        }
+    }
+
+    fun setErrorForSequence(seqId: Long, message: String) {
+        synchronized(seqLock) {
+            if (seqId < activeDisplaySeqId) return
+            val current = _feed.value
             if (current.streamingLine.isNotEmpty()) {
                 _feed.value = current.copy(streamingLine = "")
             }
-            return
+            _errorMessage.value = message
+            _status.value = CaptionStatus.ERROR
+            _lastSpeechTimestampMs.value = System.currentTimeMillis()
         }
-        val updatedLines = (current.committedLines + trimmed).takeLast(3)
-        _feed.value = CaptionFeed(committedLines = updatedLines, streamingLine = "")
-        _lines.value = updatedLines
-        _errorMessage.value = null
-        _lastSpeechTimestampMs.value = System.currentTimeMillis()
-    }
-
-    fun clearStreamingLine() {
-        val current = _feed.value
-        if (current.streamingLine.isNotEmpty()) {
-            _feed.value = current.copy(streamingLine = "")
-        }
-    }
-
-    fun appendLine(line: String) {
-        commitStreamingLine(line)
     }
 
     fun setError(message: String) {
-        clearStreamingLine()
-        _errorMessage.value = message
-        _status.value = CaptionStatus.ERROR
-        _lastSpeechTimestampMs.value = System.currentTimeMillis()
+        synchronized(seqLock) {
+            val current = _feed.value
+            if (current.streamingLine.isNotEmpty()) {
+                _feed.value = current.copy(streamingLine = "")
+            }
+            _errorMessage.value = message
+            _status.value = CaptionStatus.ERROR
+            _lastSpeechTimestampMs.value = System.currentTimeMillis()
+        }
     }
 
     fun reset() {
-        _isRunning.value = false
-        _status.value = CaptionStatus.IDLE
-        _feed.value = CaptionFeed()
-        _lines.value = emptyList()
-        _errorMessage.value = null
-        _lastSpeechTimestampMs.value = 0L
+        synchronized(seqLock) {
+            activeDisplaySeqId = 0L
+            _isRunning.value = false
+            _status.value = CaptionStatus.IDLE
+            _feed.value = CaptionFeed()
+            _lines.value = emptyList()
+            _errorMessage.value = null
+            _lastSpeechTimestampMs.value = 0L
+        }
     }
 
     fun toggle(context: Context, settingsRepository: SettingsRepository) {
         if (_isRunning.value) {
+            clearCaptions()
             try {
                 val stopIntent = Intent(context, LiveCaptionService::class.java).apply {
                     action = LiveCaptionService.ACTION_STOP
@@ -147,6 +187,7 @@ object LiveCaptionState {
             return
         }
 
+        clearCaptions()
         try {
             val consentIntent = Intent(context, LiveCaptionConsentActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
