@@ -185,12 +185,13 @@ private fun LiveCaptionFloatingCard(
     val configNight = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     val isDark = configNight || isSystemInDarkTheme()
 
-    // Gently fade during extended silence (> 8s without new captions)
+    // Gently fade and auto-clear stale captions during extended silence (> 6s without new captions)
     var isQuietFade by remember { mutableStateOf(false) }
     LaunchedEffect(lastSpeechTs, status) {
         isQuietFade = false
         if (status == CaptionStatus.LISTENING && lastSpeechTs > 0L) {
-            delay(8000L)
+            delay(6000L)
+            LiveCaptionState.clearCaptions()
             isQuietFade = true
         }
     }
@@ -213,8 +214,8 @@ private fun LiveCaptionFloatingCard(
     }
 
     val fontSp = settings.captionFontSize.spValue
-    val shape = RoundedCornerShape(20.dp)
-    val visibleLines = feed.visibleLines
+    val shape = RoundedCornerShape(18.dp)
+    val visibleLines = feed.visibleLines.takeLast(2)
     val captionTextDirection = if (settings.captionOutputMode == CaptionOutputMode.PERSIAN) {
         TextDirection.Rtl
     } else {
@@ -234,7 +235,7 @@ private fun LiveCaptionFloatingCard(
                     onDrag(dragAmount.x, dragAmount.y)
                 }
             }
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Compact header bar with tiny status dot and close button
