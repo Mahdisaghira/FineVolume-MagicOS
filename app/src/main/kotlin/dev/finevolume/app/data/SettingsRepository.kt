@@ -131,7 +131,7 @@ class SettingsRepository @Inject constructor(
     }
 
     companion object {
-        const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+        const val DEFAULT_GEMINI_MODEL = "gemini-4-live-translate"
         const val DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
     }
 }
