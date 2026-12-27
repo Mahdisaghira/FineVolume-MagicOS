@@ -52,6 +52,7 @@ class VolumeOverlayController @Inject constructor(
     private var expandedView: ComposeView? = null
 
     private val _volumeLevel = MutableStateFlow(0f)
+    private val _volumeKeyEventTick = MutableStateFlow(0L)
     private val _isVisible = MutableStateFlow(false)
     private val _isExpanded = MutableStateFlow(false)
 
@@ -60,6 +61,7 @@ class VolumeOverlayController @Inject constructor(
     private var dismissCollapsedHandler: (() -> Unit)? = null
     private var dismissExpandedHandler: (() -> Unit)? = null
     private var pendingSettingsOpen = false
+    private var pendingSystemSoundSettingsOpen = false
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedStateRegistryController = SavedStateRegistryController.create(this)
@@ -114,9 +116,10 @@ class VolumeOverlayController @Inject constructor(
         if (!settingsRepository.cachedSettings.isEnabled) return
 
         _volumeLevel.value = volume.coerceIn(0f, 1f)
+        _volumeKeyEventTick.value = _volumeKeyEventTick.value + 1L
 
         if (_isExpanded.value) {
-            resetHideTimer()
+            resetExpandedHideTimer()
             return
         }
 
@@ -126,15 +129,12 @@ class VolumeOverlayController @Inject constructor(
                 attachCollapsedView()
             }
         }
-
-        resetHideTimer()
     }
 
-    private fun resetHideTimer() {
+    private fun resetExpandedHideTimer() {
         hideJob?.cancel()
-        val timeout = if (_isExpanded.value) 10000L else 3000L
         hideJob = scope.launch {
-            delay(timeout)
+            delay(10000L)
             hide()
         }
     }
@@ -166,7 +166,7 @@ class VolumeOverlayController @Inject constructor(
         if (!settingsRepository.cachedSettings.isEnabled) return
         if (_isExpanded.value) return
         _isExpanded.value = true
-        resetHideTimer()
+        resetExpandedHideTimer()
 
         scope.launch {
             detachCollapsedView()
@@ -218,13 +218,12 @@ class VolumeOverlayController @Inject constructor(
                         val settings = settingsRepository.cachedSettings
                         MagicOsCollapsedOverlay(
                             volumeFlow = _volumeLevel,
+                            keyEventTickFlow = _volumeKeyEventTick,
                             onVolumeChange = { v ->
                                 _volumeLevel.value = v
                                 onVolumeChange?.invoke(v)
-                                resetHideTimer()
                             },
                             onExpandClick = { expandDialog() },
-                            onInteraction = { resetHideTimer() },
                             onDismissed = {
                                 detachCollapsedView()
                                 _isVisible.value = false
@@ -252,7 +251,8 @@ class VolumeOverlayController @Inject constructor(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
-                x = (12 * density).roundToInt()
+                // Base 6dp edge margin; full pill adds 4dp internal padding (= 10dp total), thin bar sits at 6dp
+                x = (6 * density).roundToInt()
                 y = 0
                 dimAmount = 0f
             }
@@ -311,14 +311,18 @@ class VolumeOverlayController @Inject constructor(
                             onVolumeChange = { v ->
                                 _volumeLevel.value = v
                                 onVolumeChange?.invoke(v)
-                                resetHideTimer()
+                                resetExpandedHideTimer()
                             },
                             onClose = { dismissExpandedInternal() },
-                            onSettingsClick = {
+                            onSystemSoundSettingsClick = {
+                                pendingSystemSoundSettingsOpen = true
+                                dismissExpandedHandler?.invoke() ?: dismissExpandedInternal()
+                            },
+                            onFineVolumeSettingsClick = {
                                 pendingSettingsOpen = true
                                 dismissExpandedHandler?.invoke() ?: dismissExpandedInternal()
                             },
-                            onInteraction = { resetHideTimer() },
+                            onInteraction = { resetExpandedHideTimer() },
                             onRegisterDismissHandler = { handler ->
                                 dismissExpandedHandler = handler
                             },
@@ -332,7 +336,6 @@ class VolumeOverlayController @Inject constructor(
 
             expandedView = view
 
-            val density = ctx.resources.displayMetrics.density
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -343,8 +346,8 @@ class VolumeOverlayController @Inject constructor(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
-                x = (12 * density).roundToInt()
+                gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
+                x = 0
                 y = 0
                 dimAmount = 0f
             }
@@ -359,6 +362,8 @@ class VolumeOverlayController @Inject constructor(
     }
 
     private fun dismissExpandedInternal() {
+        hideJob?.cancel()
+        hideJob = null
         appVolumeManager.stopObserving()
         val view = expandedView ?: return
         expandedView = null
@@ -370,7 +375,19 @@ class VolumeOverlayController @Inject constructor(
         }
         _isExpanded.value = false
         _isVisible.value = false
-        if (pendingSettingsOpen) {
+
+        if (pendingSystemSoundSettingsOpen) {
+            pendingSystemSoundSettingsOpen = false
+            try {
+                val targetCtx = serviceContext ?: context
+                val soundIntent = Intent(Settings.ACTION_SOUND_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                targetCtx.startActivity(soundIntent)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+            }
+        } else if (pendingSettingsOpen) {
             pendingSettingsOpen = false
             try {
                 onSettingsClick?.invoke()
