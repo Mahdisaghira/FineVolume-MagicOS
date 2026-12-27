@@ -135,7 +135,6 @@ class LiveCaptionOverlayController @Inject constructor(
                             onDrag = { dx, dy ->
                                 val lp = overlayLayoutParams ?: return@LiveCaptionFloatingCard
                                 lp.x += dx.roundToInt()
-                                // Gravity.BOTTOM: dragging down decreases y, dragging up increases y
                                 lp.y -= dy.roundToInt()
                                 try {
                                     wm.updateViewLayout(this, lp)
@@ -185,19 +184,19 @@ private fun LiveCaptionFloatingCard(
     val configNight = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     val isDark = configNight || isSystemInDarkTheme()
 
-    // Gently fade and auto-clear stale captions during extended silence (> 6s without new captions)
+    // Auto-clear stale lines and gently fade if no new text arrives for 6 seconds
     var isQuietFade by remember { mutableStateOf(false) }
     LaunchedEffect(lastSpeechTs, status) {
         isQuietFade = false
-        if (status == CaptionStatus.LISTENING && lastSpeechTs > 0L) {
+        if ((status == CaptionStatus.LISTENING || status == CaptionStatus.TRANSLATING) && lastSpeechTs > 0L) {
             delay(6000L)
             LiveCaptionState.clearCaptions()
             isQuietFade = true
         }
     }
     val containerAlpha by animateFloatAsState(
-        targetValue = if (isQuietFade) 0.50f else 1.0f,
-        animationSpec = tween(400),
+        targetValue = if (isQuietFade) 0.55f else 1.0f,
+        animationSpec = tween(350),
         label = "caption_silence_fade"
     )
 
@@ -209,13 +208,14 @@ private fun LiveCaptionFloatingCard(
     val dotColor = when (status) {
         CaptionStatus.LISTENING -> Color(0xFF007DFF)
         CaptionStatus.TRANSLATING -> Color(0xFF34C759)
+        CaptionStatus.RECONNECTING -> Color(0xFFFF9F0A)
         CaptionStatus.ERROR -> Color(0xFFFF3B30)
         CaptionStatus.IDLE -> textMuted
     }
 
     val fontSp = settings.captionFontSize.spValue
     val shape = RoundedCornerShape(18.dp)
-    val visibleLines = feed.visibleLines.takeLast(2)
+    val visibleLines = feed.visibleLines.takeLast(3)
     val captionTextDirection = if (settings.captionOutputMode == CaptionOutputMode.PERSIAN) {
         TextDirection.Rtl
     } else {
@@ -225,7 +225,7 @@ private fun LiveCaptionFloatingCard(
     Box(
         modifier = Modifier
             .alpha(containerAlpha)
-            .widthIn(min = 200.dp, max = 340.dp)
+            .widthIn(min = 196.dp, max = 336.dp)
             .clip(shape)
             .background(cardBg)
             .border(1.dp, cardBorder, shape)
@@ -238,7 +238,6 @@ private fun LiveCaptionFloatingCard(
             .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Compact header bar with tiny status dot and close button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -250,14 +249,15 @@ private fun LiveCaptionFloatingCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
+                            .size(6.dp)
                             .clip(CircleShape)
                             .background(dotColor)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = when (status) {
-                            CaptionStatus.TRANSLATING -> "Translating..."
+                            CaptionStatus.TRANSLATING -> "Live Translating"
+                            CaptionStatus.RECONNECTING -> "Reconnecting..."
                             CaptionStatus.ERROR -> errorMsg ?: "Caption error"
                             CaptionStatus.LISTENING -> "Live Caption"
                             CaptionStatus.IDLE -> "Idle"
@@ -273,7 +273,7 @@ private fun LiveCaptionFloatingCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(22.dp)
+                        .size(20.dp)
                         .clip(CircleShape)
                         .background(if (isDark) Color(0x1FFFFFFF) else Color(0x14000000))
                         .clickable(
@@ -286,19 +286,19 @@ private fun LiveCaptionFloatingCard(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Close Live Caption",
                         tint = textMuted,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(13.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(5.dp))
 
             if (visibleLines.isEmpty()) {
                 Text(
-                    text = "Listening for speech...",
+                    text = if (status == CaptionStatus.RECONNECTING) "Reconnecting..." else "Listening for speech...",
                     style = TextStyle(
                         fontSize = fontSp.sp,
-                        lineHeight = (fontSp + 6).sp,
+                        lineHeight = (fontSp + 5).sp,
                         color = textMuted,
                         textDirection = captionTextDirection
                     ),
@@ -313,7 +313,7 @@ private fun LiveCaptionFloatingCard(
                         text = line,
                         style = TextStyle(
                             fontSize = fontSp.sp,
-                            lineHeight = (fontSp + 7).sp,
+                            lineHeight = (fontSp + 6).sp,
                             fontWeight = if (isLatest) FontWeight.Medium else FontWeight.Normal,
                             color = if (isLatest) textPrimary else textMuted,
                             textDirection = captionTextDirection
@@ -323,7 +323,7 @@ private fun LiveCaptionFloatingCard(
                         modifier = Modifier.fillMaxWidth()
                     )
                     if (!isLatest) {
-                        Spacer(modifier = Modifier.height(3.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
                     }
                 }
             }
