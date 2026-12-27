@@ -29,7 +29,7 @@ data class AppSettings(
     val captionOutputMode: CaptionOutputMode = CaptionOutputMode.PERSIAN,
     val captionAudioSource: CaptionAudioSource = CaptionAudioSource.INTERNAL_MEDIA,
     val captionFontSize: CaptionFontSize = CaptionFontSize.MEDIUM,
-    val geminiModel: String = "gemini-3.5-flash-lite",
+    val geminiModel: String = "gemini-4-live-translate",
     val geminiBaseUrl: String = "https://generativelanguage.googleapis.com",
     val captionChunkSeconds: Float = 2.0f,
     val isLoaded: Boolean = false
