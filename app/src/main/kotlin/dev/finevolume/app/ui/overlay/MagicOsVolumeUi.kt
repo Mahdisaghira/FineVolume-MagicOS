@@ -5,9 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.media.AudioManager
 import android.os.Build
-import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -32,15 +32,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +50,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.ViewCompat
 import dev.finevolume.app.caption.LiveCaptionState
 import dev.finevolume.app.data.SettingsRepository
 import dev.finevolume.app.domain.AppVolumeManager
@@ -149,48 +152,31 @@ private fun volumeIconForLevel(level: Float): ImageVector {
 @Composable
 fun MagicOsCollapsedOverlay(
     volumeFlow: MutableStateFlow<Float>,
+    visibleFlow: MutableStateFlow<Boolean>,
     keyEventTickFlow: MutableStateFlow<Long>,
     onVolumeChange: (Float) -> Unit,
     onExpandClick: () -> Unit,
-    onDismissed: () -> Unit,
-    onRegisterDismissHandler: ((() -> Unit) -> Unit)? = null,
+    onRequestDismiss: () -> Unit,
     resolution: Int = 120,
     hapticLevel: Int = 1,
     hapticFeedbackManager: HapticFeedbackManager? = null
 ) {
     val volume by volumeFlow.collectAsState()
+    val isVisible by visibleFlow.collectAsState()
     val keyTick by keyEventTickFlow.collectAsState()
     val colors = rememberMagicOsColors()
-    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val rootView = LocalView.current
 
-    var visible by remember { mutableStateOf(false) }
     var isThinBar by remember { mutableStateOf(false) }
     var isInteracting by remember { mutableStateOf(false) }
     var touchActivityTick by remember { mutableStateOf(0L) }
-    val isDismissing = remember { mutableStateOf(false) }
+    var hitboxRect by remember { mutableStateOf<Rect?>(null) }
 
-    // Track rapid hardware volume key presses so repeated taps shrink smoothly into thin-bar mode
-    var initialKeyTick by remember { mutableStateOf(keyTick) }
+    // Track rapid hardware volume key presses
+    val initialKeyTick = remember { keyTick }
     var lastKeyPressMs by remember { mutableStateOf(0L) }
     var rapidKeyCount by remember { mutableStateOf(0) }
-
-    val handleDismiss: () -> Unit = remember(onDismissed) {
-        {
-            if (!isDismissing.value) {
-                isDismissing.value = true
-                scope.launch {
-                    visible = false
-                    delay(190L)
-                    onDismissed()
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        onRegisterDismissHandler?.invoke(handleDismiss)
-        visible = true
-    }
 
     LaunchedEffect(keyTick) {
         if (keyTick != initialKeyTick) {
@@ -207,32 +193,73 @@ fun MagicOsCollapsedOverlay(
         }
     }
 
-    // Auto-shrink to thin bar after ~800ms idle; auto-dismiss after ~2.0s idle in thin bar
-    LaunchedEffect(isThinBar, isInteracting, keyTick, touchActivityTick) {
-        if (isInteracting || isDismissing.value) return@LaunchedEffect
+    // Auto-shrink to thin bar after ~800ms idle; request animated exit after ~2.0s idle in thin bar
+    LaunchedEffect(isVisible, isThinBar, isInteracting, keyTick, touchActivityTick) {
+        if (!isVisible || isInteracting) return@LaunchedEffect
         if (!isThinBar) {
             delay(800L)
             isThinBar = true
         } else {
             delay(2000L)
-            handleDismiss()
+            onRequestDismiss()
         }
     }
 
+    // Exclude the thin-bar / pill hitbox from Android 10+ edge-back system gestures
+    DisposableEffect(rootView, hitboxRect, isVisible) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rect = hitboxRect
+            if (isVisible && rect != null && !rect.isEmpty) {
+                ViewCompat.setSystemGestureExclusionRects(rootView, listOf(rect))
+            } else {
+                ViewCompat.setSystemGestureExclusionRects(rootView, emptyList())
+            }
+        }
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    ViewCompat.setSystemGestureExclusionRects(rootView, emptyList())
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    // Entry & Exit slide + fade animation (guaranteed smooth on every attach & dismiss)
+    val hiddenOffsetPx = with(density) { 68.dp.toPx() }
+    val slideOffsetX by animateFloatAsState(
+        targetValue = if (isVisible) 0f else hiddenOffsetPx,
+        animationSpec = if (isVisible) {
+            tween(durationMillis = 220, easing = FastOutSlowInEasing)
+        } else {
+            tween(durationMillis = 210, easing = FastOutLinearInEasing)
+        },
+        label = "magicos_entry_exit_x"
+    )
+    val overlayAlpha by animateFloatAsState(
+        targetValue = if (isVisible) 1f else 0f,
+        animationSpec = if (isVisible) {
+            tween(durationMillis = 200, easing = FastOutSlowInEasing)
+        } else {
+            tween(durationMillis = 190, easing = FastOutLinearInEasing)
+        },
+        label = "magicos_entry_exit_alpha"
+    )
+
+    // Smooth 260ms Pill <-> Thin-Bar morph (no abrupt if/else view swapping)
     val pillWidth by animateDpAsState(
         targetValue = if (isThinBar) 8.dp else 44.dp,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
         label = "magicos_pill_width"
     )
     val pillCorner by animateDpAsState(
         targetValue = if (isThinBar) 4.dp else 22.dp,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
         label = "magicos_pill_corner"
     )
-    val edgePadding by animateDpAsState(
-        targetValue = if (isThinBar) 0.dp else 4.dp,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-        label = "magicos_edge_padding"
+    val edgeMargin by animateDpAsState(
+        targetValue = if (isThinBar) 6.dp else 10.dp,
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "magicos_edge_margin"
     )
     val chromeAlpha by animateFloatAsState(
         targetValue = if (isThinBar) 0f else 1f,
@@ -240,37 +267,60 @@ fun MagicOsCollapsedOverlay(
         label = "magicos_chrome_alpha"
     )
 
-    AnimatedVisibility(
-        visible = visible,
-        enter = slideInHorizontally(
-            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-            initialOffsetX = { fullWidth -> fullWidth }
-        ) + fadeIn(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)),
-        exit = slideOutHorizontally(
-            animationSpec = tween(durationMillis = 180, easing = FastOutLinearInEasing),
-            targetOffsetX = { fullWidth -> fullWidth }
-        ) + fadeOut(animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing))
+    val expandFromThinBar: () -> Unit = {
+        isThinBar = false
+        rapidKeyCount = 0
+        touchActivityTick += 1L
+    }
+
+    // Stable 68dp transparent container matching WindowManager width
+    Box(
+        contentAlignment = Alignment.CenterEnd,
+        modifier = Modifier
+            .width(68.dp)
+            .background(Color.Transparent)
+            .graphicsLayer {
+                translationX = slideOffsetX
+                alpha = overlayAlpha
+            }
     ) {
         Column(
             horizontalAlignment = Alignment.End,
             modifier = Modifier
+                .fillMaxWidth()
                 .background(Color.Transparent)
-                .padding(end = edgePadding)
         ) {
-            // Pill / Thin-Bar container (with comfortable tap target when shrunk to 8dp)
+            // Transparent 36dp+ edge-aligned hitbox wrapping the pill/thin-bar so taps & drags never miss
             Box(
                 contentAlignment = Alignment.CenterEnd,
                 modifier = Modifier
-                    .widthIn(min = if (isThinBar) 24.dp else 44.dp)
+                    .widthIn(min = 36.dp)
+                    .padding(end = edgeMargin)
+                    .onGloballyPositioned { coords ->
+                        val b = coords.boundsInRoot()
+                        // Expand exclusion rect to the right screen edge so Honor edge-back never steals taps
+                        val padRightPx = with(density) { 12.dp.toPx() }
+                        val padVertPx = with(density) { 8.dp.toPx() }
+                        hitboxRect = Rect(
+                            (b.left - padRightPx).roundToInt().coerceAtLeast(0),
+                            (b.top - padVertPx).roundToInt().coerceAtLeast(0),
+                            (b.right + padRightPx).roundToInt(),
+                            (b.bottom + padVertPx).roundToInt()
+                        )
+                    }
                     .then(
                         if (isThinBar) {
-                            Modifier.pointerInput(Unit) {
-                                detectTapGestures {
-                                    isThinBar = false
-                                    rapidKeyCount = 0
-                                    touchActivityTick += 1L
+                            Modifier
+                                .pointerInput(Unit) {
+                                    detectTapGestures { expandFromThinBar() }
                                 }
-                            }
+                                .pointerInput(Unit) {
+                                    detectVerticalDragGestures(
+                                        onDragStart = { expandFromThinBar() }
+                                    ) { change, _ ->
+                                        change.consume()
+                                    }
+                                }
                         } else {
                             Modifier
                         }
@@ -314,10 +364,11 @@ fun MagicOsCollapsedOverlay(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Compact circular '...' button underneath (fades out cleanly in thin-bar mode)
+            // Compact circular '...' button underneath (smoothly fades with pill morph)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
+                    .padding(end = edgeMargin)
                     .width(44.dp)
                     .alpha(chromeAlpha)
             ) {
@@ -329,7 +380,7 @@ fun MagicOsCollapsedOverlay(
                         .background(colors.moreButtonSurface)
                         .border(1.dp, colors.subtleBorder, CircleShape)
                         .then(
-                            if (!isThinBar) {
+                            if (!isThinBar && isVisible) {
                                 Modifier.clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null
@@ -355,12 +406,12 @@ fun MagicOsCollapsedOverlay(
 @Composable
 fun MagicOsExpandedPanel(
     volumeFlow: MutableStateFlow<Float>,
+    visibleFlow: MutableStateFlow<Boolean>,
     onVolumeChange: (Float) -> Unit,
-    onClose: () -> Unit,
+    onRequestClose: () -> Unit,
     onSystemSoundSettingsClick: () -> Unit,
     onFineVolumeSettingsClick: () -> Unit,
     onInteraction: () -> Unit,
-    onRegisterDismissHandler: ((() -> Unit) -> Unit)? = null,
     appVolumeManager: AppVolumeManager,
     settingsRepository: SettingsRepository,
     hapticFeedbackManager: HapticFeedbackManager
@@ -377,6 +428,7 @@ fun MagicOsExpandedPanel(
     val isCaptionRunning by LiveCaptionState.isRunning.collectAsState()
 
     val mediaVolume by volumeFlow.collectAsState()
+    val isPanelVisible by visibleFlow.collectAsState()
     val colors = rememberMagicOsColors()
     val scope = rememberCoroutineScope()
 
@@ -384,7 +436,6 @@ fun MagicOsExpandedPanel(
         layoutDirection == LayoutDirection.Rtl ||
             Locale.getDefault().language.equals("fa", ignoreCase = true)
     }
-    // Persian title "\u062A\u0646\u0638\u06CC\u0645 \u0645\u06CC\u0632\u0627\u0646 \u0635\u062F\u0627" when Persian/RTL, else "Volume"
     val headerTitle = if (isPersianOrRtl) {
         "\u062A\u0646\u0638\u06CC\u0645 \u0645\u06CC\u0632\u0627\u0646 \u0635\u062F\u0627"
     } else {
@@ -428,142 +479,203 @@ fun MagicOsExpandedPanel(
         onInteraction()
     }
 
-    var isPanelVisible by remember { mutableStateOf(false) }
-    val isDismissing = remember { mutableStateOf(false) }
-
-    val handleClose: () -> Unit = remember(onClose) {
-        {
-            if (!isDismissing.value) {
-                isDismissing.value = true
-                scope.launch {
-                    isPanelVisible = false
-                    delay(185L)
-                    onClose()
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        onRegisterDismissHandler?.invoke(handleClose)
-        isPanelVisible = true
-    }
+    // Smooth scale (0.90f <-> 1.0f) + fade (220ms)
+    val panelScale by animateFloatAsState(
+        targetValue = if (isPanelVisible) 1.0f else 0.90f,
+        animationSpec = if (isPanelVisible) {
+            tween(durationMillis = 220, easing = FastOutSlowInEasing)
+        } else {
+            tween(durationMillis = 200, easing = FastOutLinearInEasing)
+        },
+        label = "magicos_expanded_scale"
+    )
+    val panelAlpha by animateFloatAsState(
+        targetValue = if (isPanelVisible) 1.0f else 0f,
+        animationSpec = if (isPanelVisible) {
+            tween(durationMillis = 220, easing = FastOutSlowInEasing)
+        } else {
+            tween(durationMillis = 190, easing = FastOutLinearInEasing)
+        },
+        label = "magicos_expanded_alpha"
+    )
 
     val cardWidth = (configuration.screenWidthDp * 0.88f).dp.coerceIn(272.dp, 336.dp)
     val cardShape = RoundedCornerShape(26.dp)
 
-    AnimatedVisibility(
-        visible = isPanelVisible,
-        enter = scaleIn(
-            initialScale = 0.92f,
-            transformOrigin = TransformOrigin(0.5f, 0.5f),
-            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
-        ) + fadeIn(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)),
-        exit = slideOutHorizontally(
-            animationSpec = tween(durationMillis = 180, easing = FastOutLinearInEasing),
-            targetOffsetX = { fullWidth -> (fullWidth * 0.30f).roundToInt() }
-        ) + fadeOut(animationSpec = tween(durationMillis = 170, easing = FastOutLinearInEasing))
+    Box(
+        modifier = Modifier
+            .width(cardWidth)
+            .graphicsLayer {
+                scaleX = panelScale
+                scaleY = panelScale
+                alpha = panelAlpha
+            }
+            .shadow(
+                elevation = if (colors.isDark) 0.dp else 10.dp,
+                shape = cardShape,
+                clip = true,
+                ambientColor = Color(0x18000000),
+                spotColor = Color(0x18000000)
+            )
+            .clip(cardShape)
+            .background(colors.cardSurface)
+            .border(1.dp, colors.subtleBorder, cardShape)
     ) {
-        Box(
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
-                .width(cardWidth)
-                .shadow(
-                    elevation = if (colors.isDark) 0.dp else 10.dp,
-                    shape = cardShape,
-                    clip = true,
-                    ambientColor = Color(0x18000000),
-                    spotColor = Color(0x18000000)
-                )
-                .clip(cardShape)
-                .background(colors.cardSurface)
-                .border(1.dp, colors.subtleBorder, cardShape)
+                .fillMaxWidth()
+                .padding(16.dp)
         ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
+            // Minimal Header Row: Sound Settings Gear (tap: System Sound Settings, long-press: FineVolume Settings) | Centered Title | Compact CC Toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Minimal Header Row: Sound Settings Gear (tap: System Sound Settings, long-press: FineVolume Settings) | Centered Title | Compact CC Toggle
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(colors.headerButtonSurface)
+                        .combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { onSystemSoundSettingsClick() },
+                            onLongClick = { onFineVolumeSettingsClick() }
+                        )
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(colors.headerButtonSurface)
-                            .combinedClickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {
-                                    onSystemSoundSettingsClick()
-                                },
-                                onLongClick = {
-                                    onFineVolumeSettingsClick()
-                                }
-                            )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Settings,
-                            contentDescription = "Sound Settings",
-                            tint = colors.iconPrimary,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-
-                    Text(
-                        text = headerTitle,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.iconPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 8.dp)
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Sound Settings",
+                        tint = colors.iconPrimary,
+                        modifier = Modifier.size(17.dp)
                     )
-
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(if (isCaptionRunning) colors.accentBlue else colors.headerButtonSurface)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                onInteraction()
-                                LiveCaptionState.toggle(context, settingsRepository)
-                                handleClose()
-                            }
-                    ) {
-                        Icon(
-                            imageVector = if (isCaptionRunning) Icons.Rounded.ClosedCaption else Icons.Rounded.ClosedCaptionOff,
-                            contentDescription = "Live Caption",
-                            tint = if (isCaptionRunning) Color.White else colors.iconPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = headerTitle,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.iconPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp)
+                )
 
-                // 2-Page Swipeable Volume Content
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier.fillMaxWidth()
-                ) { page ->
-                    if (page == 0) {
-                        // Page 1 (Default): All System Volumes (Media, Ring, Notification, Call)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(if (isCaptionRunning) colors.accentBlue else colors.headerButtonSurface)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            onInteraction()
+                            LiveCaptionState.toggle(context, settingsRepository)
+                            onRequestClose()
+                        }
+                ) {
+                    Icon(
+                        imageVector = if (isCaptionRunning) Icons.Rounded.ClosedCaption else Icons.Rounded.ClosedCaptionOff,
+                        contentDescription = "Live Caption",
+                        tint = if (isCaptionRunning) Color.White else colors.iconPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth()
+            ) { page ->
+                if (page == 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        MagicOsLabeledSliderColumn(
+                            label = "Media",
+                            value = mediaVolume,
+                            onValueChange = onVolumeChange,
+                            onInteraction = onInteraction,
+                            colors = colors,
+                            vectorIcon = volumeIconForLevel(mediaVolume),
+                            resolution = resolution,
+                            hapticLevel = hapticLevel,
+                            hapticFeedbackManager = hapticFeedbackManager
+                        )
+                        MagicOsLabeledSliderColumn(
+                            label = "Ring",
+                            value = ringVol,
+                            onValueChange = { v ->
+                                ringVol = v
+                                val index = (v * ringMax).roundToInt().coerceIn(0, ringMax.toInt())
+                                try { audioManager.setStreamVolume(AudioManager.STREAM_RING, index, 0) } catch (_: Throwable) {}
+                            },
+                            onInteraction = onInteraction,
+                            colors = colors,
+                            vectorIcon = if (isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
+                            resolution = ringMax.toInt().coerceAtLeast(1),
+                            hapticLevel = hapticLevel,
+                            hapticFeedbackManager = hapticFeedbackManager
+                        )
+                        MagicOsLabeledSliderColumn(
+                            label = "Notif",
+                            value = if (isRingMuted) 0f else notifVol,
+                            onValueChange = { v ->
+                                if (!isRingMuted) {
+                                    notifVol = v
+                                    val index = (v * notifMax).roundToInt().coerceIn(0, notifMax.toInt())
+                                    try { audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, index, 0) } catch (_: Throwable) {}
+                                }
+                            },
+                            onInteraction = onInteraction,
+                            colors = colors,
+                            vectorIcon = if (isRingMuted || notifVol <= 0.005f) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
+                            resolution = notifMax.toInt().coerceAtLeast(1),
+                            hapticLevel = hapticLevel,
+                            hapticFeedbackManager = hapticFeedbackManager
+                        )
+                        MagicOsLabeledSliderColumn(
+                            label = "Call",
+                            value = callVol,
+                            onValueChange = { v ->
+                                callVol = v
+                                val index = (v * callMax).roundToInt().coerceIn(0, callMax.toInt())
+                                try { audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, index, 0) } catch (_: Throwable) {}
+                            },
+                            onInteraction = onInteraction,
+                            colors = colors,
+                            vectorIcon = Icons.Rounded.Call,
+                            resolution = callMax.toInt().coerceAtLeast(1),
+                            hapticLevel = hapticLevel,
+                            hapticFeedbackManager = hapticFeedbackManager
+                        )
+                    }
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = if (activeApps.size <= 3) {
+                                Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
+                            } else {
+                                Arrangement.spacedBy(12.dp)
+                            },
                             verticalAlignment = Alignment.Top
                         ) {
                             MagicOsLabeledSliderColumn(
@@ -577,172 +689,94 @@ fun MagicOsExpandedPanel(
                                 hapticLevel = hapticLevel,
                                 hapticFeedbackManager = hapticFeedbackManager
                             )
-                            MagicOsLabeledSliderColumn(
-                                label = "Ring",
-                                value = ringVol,
-                                onValueChange = { v ->
-                                    ringVol = v
-                                    val index = (v * ringMax).roundToInt().coerceIn(0, ringMax.toInt())
-                                    try { audioManager.setStreamVolume(AudioManager.STREAM_RING, index, 0) } catch (_: Throwable) {}
-                                },
-                                onInteraction = onInteraction,
-                                colors = colors,
-                                vectorIcon = if (isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
-                                resolution = ringMax.toInt().coerceAtLeast(1),
-                                hapticLevel = hapticLevel,
-                                hapticFeedbackManager = hapticFeedbackManager
-                            )
-                            MagicOsLabeledSliderColumn(
-                                label = "Notif",
-                                value = if (isRingMuted) 0f else notifVol,
-                                onValueChange = { v ->
-                                    if (!isRingMuted) {
-                                        notifVol = v
-                                        val index = (v * notifMax).roundToInt().coerceIn(0, notifMax.toInt())
-                                        try { audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, index, 0) } catch (_: Throwable) {}
-                                    }
-                                },
-                                onInteraction = onInteraction,
-                                colors = colors,
-                                vectorIcon = if (isRingMuted || notifVol <= 0.005f) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
-                                resolution = notifMax.toInt().coerceAtLeast(1),
-                                hapticLevel = hapticLevel,
-                                hapticFeedbackManager = hapticFeedbackManager
-                            )
-                            MagicOsLabeledSliderColumn(
-                                label = "Call",
-                                value = callVol,
-                                onValueChange = { v ->
-                                    callVol = v
-                                    val index = (v * callMax).roundToInt().coerceIn(0, callMax.toInt())
-                                    try { audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, index, 0) } catch (_: Throwable) {}
-                                },
-                                onInteraction = onInteraction,
-                                colors = colors,
-                                vectorIcon = Icons.Rounded.Call,
-                                resolution = callMax.toInt().coerceAtLeast(1),
-                                hapticLevel = hapticLevel,
-                                hapticFeedbackManager = hapticFeedbackManager
-                            )
-                        }
-                    } else {
-                        // Page 2: Per-App Volumes (Media + active audio apps)
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = if (activeApps.size <= 3) {
-                                    Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
-                                } else {
-                                    Arrangement.spacedBy(12.dp)
-                                },
-                                verticalAlignment = Alignment.Top
-                            ) {
+                            activeApps.forEach { app ->
                                 MagicOsLabeledSliderColumn(
-                                    label = "Media",
-                                    value = mediaVolume,
-                                    onValueChange = onVolumeChange,
+                                    label = app.appName,
+                                    value = app.volume,
+                                    onValueChange = { newVol -> appVolumeManager.setAppVolume(app.packageName, newVol) },
                                     onInteraction = onInteraction,
                                     colors = colors,
-                                    vectorIcon = volumeIconForLevel(mediaVolume),
+                                    appIcon = app.icon,
+                                    vectorIcon = Icons.Rounded.MusicNote,
                                     resolution = resolution,
                                     hapticLevel = hapticLevel,
                                     hapticFeedbackManager = hapticFeedbackManager
                                 )
-                                activeApps.forEach { app ->
-                                    MagicOsLabeledSliderColumn(
-                                        label = app.appName,
-                                        value = app.volume,
-                                        onValueChange = { newVol -> appVolumeManager.setAppVolume(app.packageName, newVol) },
-                                        onInteraction = onInteraction,
-                                        colors = colors,
-                                        appIcon = app.icon,
-                                        vectorIcon = Icons.Rounded.MusicNote,
-                                        resolution = resolution,
-                                        hapticLevel = hapticLevel,
-                                        hapticFeedbackManager = hapticFeedbackManager
-                                    )
-                                }
                             }
+                        }
 
-                            if (!isShizukuReady) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(colors.headerButtonSurface)
-                                        .clickable {
-                                            onInteraction()
-                                            try {
-                                                val intent = context.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                                                if (intent != null) {
-                                                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                    context.startActivity(intent)
-                                                } else {
-                                                    val browserIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://shizuku.rikka.app/"))
-                                                    browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                    context.startActivity(browserIntent)
-                                                }
-                                            } catch (_: Throwable) {}
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Security,
-                                        contentDescription = null,
-                                        tint = colors.accentBlue,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = "Open Shizuku",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colors.iconPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                        if (!isShizukuReady) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.headerButtonSurface)
+                                    .clickable {
+                                        onInteraction()
+                                        try {
+                                            val intent = context.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                                            if (intent != null) {
+                                                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                context.startActivity(intent)
+                                            } else {
+                                                val browserIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://shizuku.rikka.app/"))
+                                                browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                context.startActivity(browserIntent)
+                                            }
+                                        } catch (_: Throwable) {}
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Security,
+                                    contentDescription = null,
+                                    tint = colors.accentBlue,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Open Shizuku",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.iconPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
                 }
+            }
 
-                Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-                // Two compact page indicator dots at bottom center (tappable + synced with swipe)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    repeat(2) { index ->
-                        val isSelected = pagerState.currentPage == index
-                        val dotWidth by animateDpAsState(
-                            targetValue = if (isSelected) 14.dp else 6.dp,
-                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                            label = "magicos_page_dot"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .height(6.dp)
-                                .width(dotWidth)
-                                .clip(CircleShape)
-                                .background(if (isSelected) colors.accentBlue else colors.dotInactive)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {
-                                    onInteraction()
-                                    scope.launch { pagerState.animateScrollToPage(index) }
-                                }
-                        )
-                    }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                repeat(2) { index ->
+                    val isSelected = pagerState.currentPage == index
+                    val dotWidth by animateDpAsState(
+                        targetValue = if (isSelected) 14.dp else 6.dp,
+                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                        label = "magicos_page_dot"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .height(6.dp)
+                            .width(dotWidth)
+                            .clip(CircleShape)
+                            .background(if (isSelected) colors.accentBlue else colors.dotInactive)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                onInteraction()
+                                scope.launch { pagerState.animateScrollToPage(index) }
+                            }
+                    )
                 }
             }
         }
