@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 enum class CaptionStatus {
-    IDLE, LISTENING, TRANSLATING, ERROR
+    IDLE, LISTENING, TRANSLATING, RECONNECTING, ERROR
 }
 
 data class CaptionFeed(
@@ -19,14 +19,18 @@ data class CaptionFeed(
 ) {
     val visibleLines: List<String>
         get() = if (streamingLine.isNotEmpty()) {
-            (committedLines + streamingLine).takeLast(2)
+            (committedLines + streamingLine).takeLast(3)
         } else {
-            committedLines.takeLast(2)
+            committedLines.takeLast(3)
         }
 }
 
 object LiveCaptionState {
     const val EXTRA_OPEN_CAPTION_SETTINGS = "open_caption_settings"
+
+    private const val MAX_VISIBLE_LINES = 3
+    private const val SOFT_LINE_WRAP_CHARS = 92
+    private val MULTI_ASCII_SPACE = Regex(" {2,}")
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -46,13 +50,10 @@ object LiveCaptionState {
     private val _lastSpeechTimestampMs = MutableStateFlow(0L)
     val lastSpeechTimestampMs: StateFlow<Long> = _lastSpeechTimestampMs.asStateFlow()
 
-    private val seqLock = Any()
-    @Volatile
-    private var activeDisplaySeqId: Long = 0L
+    private val stateLock = Any()
 
     fun setRunning(running: Boolean) {
-        synchronized(seqLock) {
-            activeDisplaySeqId = 0L
+        synchronized(stateLock) {
             _feed.value = CaptionFeed()
             _lines.value = emptyList()
             _errorMessage.value = null
@@ -68,72 +69,85 @@ object LiveCaptionState {
     }
 
     fun setStatus(status: CaptionStatus) {
-        _status.value = status
-        if (status != CaptionStatus.ERROR) {
-            _errorMessage.value = null
-        }
-    }
-
-    fun lastCommittedLine(): String? {
-        return _feed.value.committedLines.lastOrNull()?.takeIf { it.isNotBlank() }
-    }
-
-    fun updateStreamingLine(seqId: Long, partialText: String) {
-        val trimmed = partialText.trim()
-        if (trimmed.isEmpty()) return
-        synchronized(seqLock) {
-            if (seqId < activeDisplaySeqId) return
-            activeDisplaySeqId = seqId
-            val current = _feed.value
-            if (current.streamingLine == trimmed) return
-            _feed.value = current.copy(streamingLine = trimmed)
-            _errorMessage.value = null
-            _lastSpeechTimestampMs.value = System.currentTimeMillis()
-        }
-    }
-
-    fun commitStreamingLine(seqId: Long, finalText: String) {
-        val trimmed = finalText.trim()
-        synchronized(seqLock) {
-            if (seqId < activeDisplaySeqId) return
-            activeDisplaySeqId = seqId
-            val current = _feed.value
-            if (trimmed.isEmpty()) {
-                if (current.streamingLine.isNotEmpty()) {
-                    _feed.value = current.copy(streamingLine = "")
-                }
-                return
+        synchronized(stateLock) {
+            _status.value = status
+            if (status != CaptionStatus.ERROR) {
+                _errorMessage.value = null
             }
-            val updatedLines = (current.committedLines + trimmed).takeLast(2)
-            _feed.value = CaptionFeed(committedLines = updatedLines, streamingLine = "")
-            _lines.value = updatedLines
+        }
+    }
+
+    /**
+     * Appends an incremental UTF-8 transcript fragment from the Gemini Live WebSocket
+     * while preserving Persian half-spaces (\u200C) and rolling long continuous speech
+     * cleanly into up to 3 visible lines.
+     */
+    fun appendStreamingFragment(fragment: String) {
+        // Preserve Persian ZWNJ (\u200C); only normalize newlines/tabs
+        val normalized = fragment
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace('\t', ' ')
+        if (normalized.isEmpty()) return
+
+        synchronized(stateLock) {
+            val current = _feed.value
+            val combined = (current.streamingLine + normalized)
+                .replace(MULTI_ASCII_SPACE, " ")
+                .trimStart()
+            if (combined.isEmpty()) return
+
+            if (combined.length > SOFT_LINE_WRAP_CHARS) {
+                val splitIdx = combined.lastIndexOf(' ', SOFT_LINE_WRAP_CHARS)
+                if (splitIdx > 24) {
+                    val finishedLine = combined.substring(0, splitIdx).trim()
+                    val remainder = combined.substring(splitIdx + 1).trimStart()
+                    val updatedCommitted = (current.committedLines + finishedLine).takeLast(MAX_VISIBLE_LINES)
+                    _feed.value = CaptionFeed(committedLines = updatedCommitted, streamingLine = remainder)
+                    _lines.value = updatedCommitted
+                } else {
+                    _feed.value = current.copy(streamingLine = combined)
+                }
+            } else {
+                _feed.value = current.copy(streamingLine = combined)
+            }
+
+            _status.value = CaptionStatus.TRANSLATING
             _errorMessage.value = null
             _lastSpeechTimestampMs.value = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Finalizes the current streaming turn into committedLines when serverContent.turnComplete arrives.
+     */
+    fun onTurnComplete() {
+        synchronized(stateLock) {
+            val current = _feed.value
+            val finished = current.streamingLine.trim()
+            if (finished.isNotEmpty()) {
+                val updatedCommitted = (current.committedLines + finished).takeLast(MAX_VISIBLE_LINES)
+                _feed.value = CaptionFeed(committedLines = updatedCommitted, streamingLine = "")
+                _lines.value = updatedCommitted
+                _lastSpeechTimestampMs.value = System.currentTimeMillis()
+            } else if (current.streamingLine.isNotEmpty()) {
+                _feed.value = current.copy(streamingLine = "")
+            }
+            if (_isRunning.value && _status.value == CaptionStatus.TRANSLATING) {
+                _status.value = CaptionStatus.LISTENING
+            }
         }
     }
 
     fun clearCaptions() {
-        synchronized(seqLock) {
+        synchronized(stateLock) {
             _feed.value = CaptionFeed()
             _lines.value = emptyList()
         }
     }
 
-    fun setErrorForSequence(seqId: Long, message: String) {
-        synchronized(seqLock) {
-            if (seqId < activeDisplaySeqId) return
-            val current = _feed.value
-            if (current.streamingLine.isNotEmpty()) {
-                _feed.value = current.copy(streamingLine = "")
-            }
-            _errorMessage.value = message
-            _status.value = CaptionStatus.ERROR
-            _lastSpeechTimestampMs.value = System.currentTimeMillis()
-        }
-    }
-
     fun setError(message: String) {
-        synchronized(seqLock) {
+        synchronized(stateLock) {
             val current = _feed.value
             if (current.streamingLine.isNotEmpty()) {
                 _feed.value = current.copy(streamingLine = "")
@@ -145,8 +159,7 @@ object LiveCaptionState {
     }
 
     fun reset() {
-        synchronized(seqLock) {
-            activeDisplaySeqId = 0L
+        synchronized(stateLock) {
             _isRunning.value = false
             _status.value = CaptionStatus.IDLE
             _feed.value = CaptionFeed()
