@@ -38,10 +38,10 @@ class SettingsRepository @Inject constructor(
 
     val settings: Flow<AppSettings> = dataStore.data.map { prefs ->
         val s = AppSettings(
-            mediaResolution = prefs[MEDIA_RES] ?: 120,
-            mediaIncrement = prefs[MEDIA_INC] ?: 1,
-            longPressRepeatIntervalMs = prefs[LONG_PRESS_INTERVAL] ?: 60,
-            hapticLevel = prefs[HAPTIC_LVL] ?: 1,
+            mediaResolution = prefs[MEDIA_RES] ?: DEFAULT_MEDIA_RESOLUTION,
+            mediaIncrement = prefs[MEDIA_INC] ?: DEFAULT_MEDIA_INCREMENT,
+            longPressRepeatIntervalMs = prefs[LONG_PRESS_INTERVAL] ?: DEFAULT_LONG_PRESS_INTERVAL_MS,
+            hapticLevel = prefs[HAPTIC_LVL] ?: DEFAULT_HAPTIC_LEVEL,
             accelerationMode = runCatching {
                 AccelerationMode.valueOf(prefs[ACCEL_MODE] ?: "EXPONENTIAL")
             }.getOrDefault(AccelerationMode.EXPONENTIAL),
@@ -131,6 +131,10 @@ class SettingsRepository @Inject constructor(
     }
 
     companion object {
+        const val DEFAULT_MEDIA_RESOLUTION = 500
+        const val DEFAULT_MEDIA_INCREMENT = 32
+        const val DEFAULT_LONG_PRESS_INTERVAL_MS = 49
+        const val DEFAULT_HAPTIC_LEVEL = 1
         const val DEFAULT_GEMINI_MODEL = "gemini-4-live-translate"
         const val DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
     }
