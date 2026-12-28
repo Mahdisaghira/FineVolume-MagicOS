@@ -52,6 +52,7 @@ class VolumeOverlayController @Inject constructor(
     private var expandedView: ComposeView? = null
 
     private val _volumeLevel = MutableStateFlow(0f)
+    private val _activeStreamType = MutableStateFlow(AudioManager.STREAM_MUSIC)
     private val _volumeKeyEventTick = MutableStateFlow(0L)
     private val _collapsedVisible = MutableStateFlow(false)
     private val _expandedVisible = MutableStateFlow(false)
@@ -120,10 +121,11 @@ class VolumeOverlayController @Inject constructor(
         expandedRemoveJob = null
     }
 
-    fun show(volume: Float) {
+    fun show(volume: Float, streamType: Int = AudioManager.STREAM_MUSIC) {
         if (serviceContext == null) return
         if (!settingsRepository.cachedSettings.isEnabled) return
 
+        _activeStreamType.value = streamType
         _volumeLevel.value = volume.coerceIn(0f, 1f)
         _volumeKeyEventTick.value = _volumeKeyEventTick.value + 1L
 
@@ -148,6 +150,24 @@ class VolumeOverlayController @Inject constructor(
                 _isVisible.value = true
                 _collapsedVisible.value = true
             }
+        }
+    }
+
+    private fun handleCollapsedSliderChange(newVolume: Float) {
+        val clamped = newVolume.coerceIn(0f, 1f)
+        _volumeLevel.value = clamped
+        val stream = _activeStreamType.value
+        if (stream == AudioManager.STREAM_VOICE_CALL || stream == AudioManager.STREAM_ALARM) {
+            try {
+                val am = (serviceContext ?: context).getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null) {
+                    val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+                    val idx = (clamped * max).roundToInt().coerceIn(0, max)
+                    am.setStreamVolume(stream, idx, 0)
+                }
+            } catch (_: Throwable) {}
+        } else {
+            onVolumeChange?.invoke(clamped)
         }
     }
 
@@ -250,12 +270,10 @@ class VolumeOverlayController @Inject constructor(
                         val settings = settingsRepository.cachedSettings
                         MagicOsCollapsedOverlay(
                             volumeFlow = _volumeLevel,
+                            streamTypeFlow = _activeStreamType,
                             visibleFlow = _collapsedVisible,
                             keyEventTickFlow = _volumeKeyEventTick,
-                            onVolumeChange = { v ->
-                                _volumeLevel.value = v
-                                onVolumeChange?.invoke(v)
-                            },
+                            onVolumeChange = { v -> handleCollapsedSliderChange(v) },
                             onExpandClick = { expandDialog() },
                             onRequestDismiss = { requestCollapsedDismiss() },
                             resolution = settings.mediaResolution,
@@ -266,7 +284,12 @@ class VolumeOverlayController @Inject constructor(
                 }
             }
 
-            val density = ctx.resources.displayMetrics.density
+            val dm = ctx.resources.displayMetrics
+            val density = dm.density
+            val screenHeightPx = dm.heightPixels
+            // Upper-middle vertical alignment (~27% from top) aligned near hardware volume buttons
+            val collapsedTopOffsetPx = (screenHeightPx * 0.27f).roundToInt()
+
             // Stable 68dp transparent container width so WindowManager never snaps during thin-bar morph
             // FLAG_NOT_TOUCHABLE is NEVER set so thin-bar taps and drags always register
             val params = WindowManager.LayoutParams(
@@ -279,9 +302,9 @@ class VolumeOverlayController @Inject constructor(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+                gravity = Gravity.TOP or Gravity.RIGHT
                 x = 0
-                y = 0
+                y = collapsedTopOffsetPx
                 dimAmount = 0f
             }
 
@@ -369,6 +392,10 @@ class VolumeOverlayController @Inject constructor(
 
             expandedView = view
 
+            val screenHeightPx = ctx.resources.displayMetrics.heightPixels
+            // Upper-middle positioning (~20% from top, centered clearly above vertical midpoint)
+            val expandedTopOffsetPx = (screenHeightPx * 0.20f).roundToInt()
+
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -379,9 +406,9 @@ class VolumeOverlayController @Inject constructor(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 x = 0
-                y = 0
+                y = expandedTopOffsetPx
                 dimAmount = 0f
             }
 
