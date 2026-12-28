@@ -17,9 +17,9 @@ enum class CaptionFontSize(val spValue: Int) {
 }
 
 data class AppSettings(
-    val mediaResolution: Int = 120,
-    val mediaIncrement: Int = 1,
-    val longPressRepeatIntervalMs: Int = 60,
+    val mediaResolution: Int = 500,
+    val mediaIncrement: Int = 32,
+    val longPressRepeatIntervalMs: Int = 49,
     val bitPerfectProtection: Boolean = true,
     val hapticLevel: Int = 1,
     val accelerationMode: AccelerationMode = AccelerationMode.EXPONENTIAL,
