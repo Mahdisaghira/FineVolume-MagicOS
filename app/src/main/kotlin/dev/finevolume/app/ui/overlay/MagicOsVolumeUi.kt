@@ -149,24 +149,44 @@ private fun volumeIconForLevel(level: Float): ImageVector {
     }
 }
 
+private fun collapsedIconForStream(streamType: Int, level: Float): ImageVector {
+    return when (streamType) {
+        AudioManager.STREAM_VOICE_CALL -> Icons.Rounded.Call
+        AudioManager.STREAM_ALARM -> Icons.Rounded.Alarm
+        else -> volumeIconForLevel(level)
+    }
+}
+
 @Composable
 fun MagicOsCollapsedOverlay(
     volumeFlow: MutableStateFlow<Float>,
+    streamTypeFlow: MutableStateFlow<Int>,
     visibleFlow: MutableStateFlow<Boolean>,
     keyEventTickFlow: MutableStateFlow<Long>,
     onVolumeChange: (Float) -> Unit,
     onExpandClick: () -> Unit,
     onRequestDismiss: () -> Unit,
-    resolution: Int = 120,
+    resolution: Int = 500,
     hapticLevel: Int = 1,
     hapticFeedbackManager: HapticFeedbackManager? = null
 ) {
+    val context = LocalContext.current
+    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
     val volume by volumeFlow.collectAsState()
+    val activeStream by streamTypeFlow.collectAsState()
     val isVisible by visibleFlow.collectAsState()
     val keyTick by keyEventTickFlow.collectAsState()
     val colors = rememberMagicOsColors()
     val density = LocalDensity.current
     val rootView = LocalView.current
+
+    val effectiveResolution = remember(activeStream, resolution) {
+        if (activeStream == AudioManager.STREAM_VOICE_CALL || activeStream == AudioManager.STREAM_ALARM) {
+            runCatching { audioManager?.getStreamMaxVolume(activeStream)?.coerceAtLeast(1) ?: 7 }.getOrDefault(7)
+        } else {
+            resolution.coerceAtLeast(1)
+        }
+    }
 
     var isThinBar by remember { mutableStateOf(false) }
     var isInteracting by remember { mutableStateOf(false) }
@@ -348,14 +368,18 @@ fun MagicOsCollapsedOverlay(
                             }
                         },
                         colors = colors,
-                        vectorIcon = volumeIconForLevel(volume),
-                        contentDescription = "Media Volume",
+                        vectorIcon = collapsedIconForStream(activeStream, volume),
+                        contentDescription = when (activeStream) {
+                            AudioManager.STREAM_VOICE_CALL -> "Call Volume"
+                            AudioManager.STREAM_ALARM -> "Alarm Volume"
+                            else -> "Media Volume"
+                        },
                         width = pillWidth,
                         height = 156.dp,
                         cornerRadius = pillCorner,
                         iconAlpha = chromeAlpha,
                         interactive = !isThinBar,
-                        resolution = resolution,
+                        resolution = effectiveResolution,
                         hapticLevel = hapticLevel,
                         hapticFeedbackManager = hapticFeedbackManager
                     )
@@ -441,6 +465,11 @@ fun MagicOsExpandedPanel(
     } else {
         "Volume"
     }
+    val alarmLabel = if (isPersianOrRtl) {
+        "\u0622\u0644\u0627\u0631\u0645"
+    } else {
+        "Alarm"
+    }
 
     var currentRingerMode by remember {
         mutableStateOf(runCatching { audioManager.ringerMode }.getOrDefault(AudioManager.RINGER_MODE_NORMAL))
@@ -467,12 +496,14 @@ fun MagicOsExpandedPanel(
     var ringVol by remember { mutableStateOf(runCatching { audioManager.getStreamVolume(AudioManager.STREAM_RING) / ringMax }.getOrDefault(0.5f)) }
     val notifMax = remember { runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION).toFloat().coerceAtLeast(1f) }.getOrDefault(1f) }
     var notifVol by remember { mutableStateOf(runCatching { audioManager.getStreamVolume(AudioManager.STREAM_NOTIFICATION) / notifMax }.getOrDefault(0.5f)) }
+    val alarmMax = remember { runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM).toFloat().coerceAtLeast(1f) }.getOrDefault(1f) }
+    var alarmVol by remember { mutableStateOf(runCatching { audioManager.getStreamVolume(AudioManager.STREAM_ALARM) / alarmMax }.getOrDefault(0.5f)) }
     val callMax = remember { runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL).toFloat().coerceAtLeast(1f) }.getOrDefault(1f) }
     var callVol by remember { mutableStateOf(runCatching { audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) / callMax }.getOrDefault(0.5f)) }
 
     val isRingMuted = currentRingerMode != AudioManager.RINGER_MODE_NORMAL || ringVol <= 0.005f
 
-    // 2-page swipeable pager: Page 0 = All System Volumes (default), Page 1 = Per-App Volumes
+    // 2-page swipeable pager: Page 0 = All System Volumes (5 sliders), Page 1 = Per-App Volumes
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
 
     LaunchedEffect(pagerState.currentPage) {
@@ -499,7 +530,7 @@ fun MagicOsExpandedPanel(
         label = "magicos_expanded_alpha"
     )
 
-    val cardWidth = (configuration.screenWidthDp * 0.88f).dp.coerceIn(272.dp, 336.dp)
+    val cardWidth = (configuration.screenWidthDp * 0.90f).dp.coerceIn(292.dp, 360.dp)
     val cardShape = RoundedCornerShape(26.dp)
 
     Box(
@@ -525,7 +556,7 @@ fun MagicOsExpandedPanel(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp)
+                .padding(horizontal = 14.dp, vertical = 16.dp)
         ) {
             // Minimal Header Row: Sound Settings Gear (tap: System Sound Settings, long-press: FineVolume Settings) | Centered Title | Compact CC Toggle
             Row(
@@ -599,8 +630,10 @@ fun MagicOsExpandedPanel(
             ) { page ->
                 if (page == 0) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.Top
                     ) {
                         MagicOsLabeledSliderColumn(
@@ -610,6 +643,8 @@ fun MagicOsExpandedPanel(
                             onInteraction = onInteraction,
                             colors = colors,
                             vectorIcon = volumeIconForLevel(mediaVolume),
+                            columnWidth = 48.dp,
+                            pillWidth = 42.dp,
                             resolution = resolution,
                             hapticLevel = hapticLevel,
                             hapticFeedbackManager = hapticFeedbackManager
@@ -624,7 +659,9 @@ fun MagicOsExpandedPanel(
                             },
                             onInteraction = onInteraction,
                             colors = colors,
-                            vectorIcon = if (isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
+                            vectorIcon = if (isRingMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
+                            columnWidth = 48.dp,
+                            pillWidth = 42.dp,
                             resolution = ringMax.toInt().coerceAtLeast(1),
                             hapticLevel = hapticLevel,
                             hapticFeedbackManager = hapticFeedbackManager
@@ -641,8 +678,27 @@ fun MagicOsExpandedPanel(
                             },
                             onInteraction = onInteraction,
                             colors = colors,
-                            vectorIcon = if (isRingMuted || notifVol <= 0.005f) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
+                            vectorIcon = Icons.Rounded.Sms,
+                            columnWidth = 48.dp,
+                            pillWidth = 42.dp,
                             resolution = notifMax.toInt().coerceAtLeast(1),
+                            hapticLevel = hapticLevel,
+                            hapticFeedbackManager = hapticFeedbackManager
+                        )
+                        MagicOsLabeledSliderColumn(
+                            label = alarmLabel,
+                            value = alarmVol,
+                            onValueChange = { v ->
+                                alarmVol = v
+                                val index = (v * alarmMax).roundToInt().coerceIn(0, alarmMax.toInt())
+                                try { audioManager.setStreamVolume(AudioManager.STREAM_ALARM, index, 0) } catch (_: Throwable) {}
+                            },
+                            onInteraction = onInteraction,
+                            colors = colors,
+                            vectorIcon = Icons.Rounded.Alarm,
+                            columnWidth = 48.dp,
+                            pillWidth = 42.dp,
+                            resolution = alarmMax.toInt().coerceAtLeast(1),
                             hapticLevel = hapticLevel,
                             hapticFeedbackManager = hapticFeedbackManager
                         )
@@ -657,6 +713,8 @@ fun MagicOsExpandedPanel(
                             onInteraction = onInteraction,
                             colors = colors,
                             vectorIcon = Icons.Rounded.Call,
+                            columnWidth = 48.dp,
+                            pillWidth = 42.dp,
                             resolution = callMax.toInt().coerceAtLeast(1),
                             hapticLevel = hapticLevel,
                             hapticFeedbackManager = hapticFeedbackManager
@@ -792,13 +850,15 @@ private fun MagicOsLabeledSliderColumn(
     colors: MagicOsColors,
     vectorIcon: ImageVector,
     appIcon: ImageBitmap? = null,
-    resolution: Int = 120,
+    columnWidth: Dp = 54.dp,
+    pillWidth: Dp = 46.dp,
+    resolution: Int = 500,
     hapticLevel: Int = 1,
     hapticFeedbackManager: HapticFeedbackManager? = null
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.width(54.dp)
+        modifier = Modifier.width(columnWidth)
     ) {
         MagicOsVerticalPillSlider(
             value = value,
@@ -808,9 +868,9 @@ private fun MagicOsLabeledSliderColumn(
             vectorIcon = vectorIcon,
             appIcon = appIcon,
             contentDescription = label,
-            width = 46.dp,
+            width = pillWidth,
             height = 148.dp,
-            cornerRadius = 23.dp,
+            cornerRadius = pillWidth / 2f,
             resolution = resolution,
             hapticLevel = hapticLevel,
             hapticFeedbackManager = hapticFeedbackManager
@@ -839,13 +899,13 @@ fun MagicOsVerticalPillSlider(
     contentDescription: String,
     modifier: Modifier = Modifier,
     appIcon: ImageBitmap? = null,
-    width: Dp = 46.dp,
+    width: Dp = 44.dp,
     height: Dp = 148.dp,
-    cornerRadius: Dp = 23.dp,
+    cornerRadius: Dp = 22.dp,
     iconAlpha: Float = 1f,
     interactive: Boolean = true,
     onDraggingChanged: ((Boolean) -> Unit)? = null,
-    resolution: Int = 120,
+    resolution: Int = 500,
     hapticLevel: Int = 1,
     hapticFeedbackManager: HapticFeedbackManager? = null
 ) {
