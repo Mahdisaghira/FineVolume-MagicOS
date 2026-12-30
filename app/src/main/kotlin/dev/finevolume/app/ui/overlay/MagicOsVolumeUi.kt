@@ -52,9 +52,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
 import dev.finevolume.app.caption.LiveCaptionState
+import dev.finevolume.app.data.AppThemeStyle
 import dev.finevolume.app.data.SettingsRepository
 import dev.finevolume.app.domain.AppVolumeManager
 import dev.finevolume.app.service.HapticFeedbackManager
+import dev.finevolume.app.ui.theme.NordicAuroraPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -64,15 +66,23 @@ import kotlin.math.roundToInt
 data class MagicOsColors(
     val cardSurface: Color,
     val moreButtonSurface: Color,
+    val moreButtonIcon: Color,
     val trackInactive: Color,
     val activeFill: Color,
+    val thinBarActiveFill: Color,
+    val activeTopHighlight: Color?,
     val iconPrimary: Color,
     val iconOnActiveFill: Color,
     val labelSecondary: Color,
     val subtleBorder: Color,
     val headerButtonSurface: Color,
     val accentBlue: Color,
+    val ccActiveBg: Color,
+    val ccActiveFg: Color,
+    val activeDot: Color,
     val dotInactive: Color,
+    val cardCornerRadius: Dp,
+    val useDropShadow: Boolean,
     val isDark: Boolean
 )
 
@@ -104,39 +114,105 @@ fun MagicOsVolumeTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-fun rememberMagicOsColors(): MagicOsColors {
+fun rememberMagicOsColors(themeStyle: AppThemeStyle = AppThemeStyle.MAGIC_OS): MagicOsColors {
     val isDark = isMagicOsDarkTheme()
-    return remember(isDark) {
-        if (isDark) {
-            MagicOsColors(
-                cardSurface = Color(0xF21E2024),
-                moreButtonSurface = Color(0xF21E2024),
-                trackInactive = Color(0xFF383A40),
-                activeFill = Color(0xFFF2F3F7),
-                iconPrimary = Color(0xFFF2F3F7),
-                iconOnActiveFill = Color(0xFF1C1C1E),
-                labelSecondary = Color(0xFFB5B8C0),
-                subtleBorder = Color(0x22FFFFFF),
-                headerButtonSurface = Color(0x1CFFFFFF),
-                accentBlue = Color(0xFF007DFF),
-                dotInactive = Color(0xFF555860),
-                isDark = true
-            )
+    return remember(isDark, themeStyle) {
+        if (themeStyle == AppThemeStyle.NORDIC_AURORA) {
+            if (isDark) {
+                MagicOsColors(
+                    cardSurface = NordicAuroraPalette.DarkOverlaySurface,
+                    moreButtonSurface = NordicAuroraPalette.DarkOverlaySurface,
+                    moreButtonIcon = NordicAuroraPalette.EmeraldMist,
+                    trackInactive = NordicAuroraPalette.DarkTrackInactive,
+                    activeFill = NordicAuroraPalette.EmeraldPrimary,
+                    thinBarActiveFill = NordicAuroraPalette.EmeraldLuminous,
+                    activeTopHighlight = NordicAuroraPalette.EmeraldLuminous,
+                    iconPrimary = NordicAuroraPalette.DarkTextPrimary,
+                    iconOnActiveFill = NordicAuroraPalette.DarkTextPrimary,
+                    labelSecondary = NordicAuroraPalette.DarkTextSecondary,
+                    subtleBorder = NordicAuroraPalette.DarkBorder,
+                    headerButtonSurface = NordicAuroraPalette.DarkTrackInactive,
+                    accentBlue = NordicAuroraPalette.EmeraldLuminous,
+                    ccActiveBg = NordicAuroraPalette.GlacierBgDark,
+                    ccActiveFg = NordicAuroraPalette.GlacierFgDark,
+                    activeDot = NordicAuroraPalette.EmeraldLuminous,
+                    dotInactive = NordicAuroraPalette.DarkDotInactive,
+                    cardCornerRadius = 20.dp,
+                    useDropShadow = false,
+                    isDark = true
+                )
+            } else {
+                MagicOsColors(
+                    cardSurface = NordicAuroraPalette.LightOverlaySurface,
+                    moreButtonSurface = NordicAuroraPalette.LightOverlaySurface,
+                    moreButtonIcon = NordicAuroraPalette.EmeraldPrimary,
+                    trackInactive = NordicAuroraPalette.LightTrackInactive,
+                    activeFill = NordicAuroraPalette.EmeraldPrimary,
+                    thinBarActiveFill = NordicAuroraPalette.EmeraldPrimary,
+                    activeTopHighlight = NordicAuroraPalette.EmeraldLuminous,
+                    iconPrimary = NordicAuroraPalette.LightTextPrimary,
+                    iconOnActiveFill = Color.White,
+                    labelSecondary = NordicAuroraPalette.LightTextSecondary,
+                    subtleBorder = NordicAuroraPalette.LightBorder,
+                    headerButtonSurface = NordicAuroraPalette.LightTrackInactive,
+                    accentBlue = NordicAuroraPalette.EmeraldPrimary,
+                    ccActiveBg = NordicAuroraPalette.GlacierBgLight,
+                    ccActiveFg = NordicAuroraPalette.GlacierFgLight,
+                    activeDot = NordicAuroraPalette.EmeraldPrimary,
+                    dotInactive = NordicAuroraPalette.LightDotInactive,
+                    cardCornerRadius = 20.dp,
+                    useDropShadow = false,
+                    isDark = false
+                )
+            }
         } else {
-            MagicOsColors(
-                cardSurface = Color(0xF5F7F8FA),
-                moreButtonSurface = Color(0xFFF7F8FA),
-                trackInactive = Color(0xFFDCDFE4),
-                activeFill = Color(0xFFFFFFFF),
-                iconPrimary = Color(0xFF1C1C1E),
-                iconOnActiveFill = Color(0xFF1C1C1E),
-                labelSecondary = Color(0xFF555860),
-                subtleBorder = Color(0x18000000),
-                headerButtonSurface = Color(0x12000000),
-                accentBlue = Color(0xFF007DFF),
-                dotInactive = Color(0xFFB8BCC4),
-                isDark = false
-            )
+            if (isDark) {
+                MagicOsColors(
+                    cardSurface = Color(0xF21E2024),
+                    moreButtonSurface = Color(0xF21E2024),
+                    moreButtonIcon = Color(0xFFF2F3F7),
+                    trackInactive = Color(0xFF383A40),
+                    activeFill = Color(0xFFF2F3F7),
+                    thinBarActiveFill = Color(0xFFF2F3F7),
+                    activeTopHighlight = null,
+                    iconPrimary = Color(0xFFF2F3F7),
+                    iconOnActiveFill = Color(0xFF1C1C1E),
+                    labelSecondary = Color(0xFFB5B8C0),
+                    subtleBorder = Color(0x22FFFFFF),
+                    headerButtonSurface = Color(0x1CFFFFFF),
+                    accentBlue = Color(0xFF007DFF),
+                    ccActiveBg = Color(0xFF007DFF),
+                    ccActiveFg = Color.White,
+                    activeDot = Color(0xFF007DFF),
+                    dotInactive = Color(0xFF555860),
+                    cardCornerRadius = 26.dp,
+                    useDropShadow = false,
+                    isDark = true
+                )
+            } else {
+                MagicOsColors(
+                    cardSurface = Color(0xF5F7F8FA),
+                    moreButtonSurface = Color(0xFFF7F8FA),
+                    moreButtonIcon = Color(0xFF1C1C1E),
+                    trackInactive = Color(0xFFDCDFE4),
+                    activeFill = Color(0xFFFFFFFF),
+                    thinBarActiveFill = Color(0xFFFFFFFF),
+                    activeTopHighlight = null,
+                    iconPrimary = Color(0xFF1C1C1E),
+                    iconOnActiveFill = Color(0xFF1C1C1E),
+                    labelSecondary = Color(0xFF555860),
+                    subtleBorder = Color(0x18000000),
+                    headerButtonSurface = Color(0x12000000),
+                    accentBlue = Color(0xFF007DFF),
+                    ccActiveBg = Color(0xFF007DFF),
+                    ccActiveFg = Color.White,
+                    activeDot = Color(0xFF007DFF),
+                    dotInactive = Color(0xFFB8BCC4),
+                    cardCornerRadius = 26.dp,
+                    useDropShadow = true,
+                    isDark = false
+                )
+            }
         }
     }
 }
@@ -166,19 +242,22 @@ fun MagicOsCollapsedOverlay(
     onVolumeChange: (Float) -> Unit,
     onExpandClick: () -> Unit,
     onRequestDismiss: () -> Unit,
-    resolution: Int = 500,
-    hapticLevel: Int = 1,
+    settingsRepository: SettingsRepository,
     hapticFeedbackManager: HapticFeedbackManager? = null
 ) {
     val context = LocalContext.current
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+    val settings by settingsRepository.settings.collectAsState(initial = settingsRepository.cachedSettings)
     val volume by volumeFlow.collectAsState()
     val activeStream by streamTypeFlow.collectAsState()
     val isVisible by visibleFlow.collectAsState()
     val keyTick by keyEventTickFlow.collectAsState()
-    val colors = rememberMagicOsColors()
+    val colors = rememberMagicOsColors(settings.themeStyle)
     val density = LocalDensity.current
     val rootView = LocalView.current
+
+    val resolution = settings.mediaResolution
+    val hapticLevel = settings.hapticLevel
 
     val effectiveResolution = remember(activeStream, resolution) {
         if (activeStream == AudioManager.STREAM_VOICE_CALL || activeStream == AudioManager.STREAM_ALARM) {
@@ -368,6 +447,7 @@ fun MagicOsCollapsedOverlay(
                             }
                         },
                         colors = colors,
+                        activeFillOverride = if (isThinBar) colors.thinBarActiveFill else null,
                         vectorIcon = collapsedIconForStream(activeStream, volume),
                         contentDescription = when (activeStream) {
                             AudioManager.STREAM_VOICE_CALL -> "Call Volume"
@@ -417,7 +497,7 @@ fun MagicOsCollapsedOverlay(
                     Icon(
                         imageVector = Icons.Rounded.MoreHoriz,
                         contentDescription = "Expand Volume Panel",
-                        tint = colors.iconPrimary,
+                        tint = colors.moreButtonIcon,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -453,7 +533,7 @@ fun MagicOsExpandedPanel(
 
     val mediaVolume by volumeFlow.collectAsState()
     val isPanelVisible by visibleFlow.collectAsState()
-    val colors = rememberMagicOsColors()
+    val colors = rememberMagicOsColors(settings.themeStyle)
     val scope = rememberCoroutineScope()
 
     val isPersianOrRtl = remember(layoutDirection) {
@@ -531,7 +611,7 @@ fun MagicOsExpandedPanel(
     )
 
     val cardWidth = (configuration.screenWidthDp * 0.90f).dp.coerceIn(292.dp, 360.dp)
-    val cardShape = RoundedCornerShape(26.dp)
+    val cardShape = RoundedCornerShape(colors.cardCornerRadius)
 
     Box(
         modifier = Modifier
@@ -542,7 +622,7 @@ fun MagicOsExpandedPanel(
                 alpha = panelAlpha
             }
             .shadow(
-                elevation = if (colors.isDark) 0.dp else 10.dp,
+                elevation = if (colors.useDropShadow) 10.dp else 0.dp,
                 shape = cardShape,
                 clip = true,
                 ambientColor = Color(0x18000000),
@@ -603,7 +683,7 @@ fun MagicOsExpandedPanel(
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
-                        .background(if (isCaptionRunning) colors.accentBlue else colors.headerButtonSurface)
+                        .background(if (isCaptionRunning) colors.ccActiveBg else colors.headerButtonSurface)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -616,7 +696,7 @@ fun MagicOsExpandedPanel(
                     Icon(
                         imageVector = if (isCaptionRunning) Icons.Rounded.ClosedCaption else Icons.Rounded.ClosedCaptionOff,
                         contentDescription = "Live Caption",
-                        tint = if (isCaptionRunning) Color.White else colors.iconPrimary,
+                        tint = if (isCaptionRunning) colors.ccActiveFg else colors.iconPrimary,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -826,7 +906,7 @@ fun MagicOsExpandedPanel(
                             .height(6.dp)
                             .width(dotWidth)
                             .clip(CircleShape)
-                            .background(if (isSelected) colors.accentBlue else colors.dotInactive)
+                            .background(if (isSelected) colors.activeDot else colors.dotInactive)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
@@ -899,6 +979,7 @@ fun MagicOsVerticalPillSlider(
     contentDescription: String,
     modifier: Modifier = Modifier,
     appIcon: ImageBitmap? = null,
+    activeFillOverride: Color? = null,
     width: Dp = 44.dp,
     height: Dp = 148.dp,
     cornerRadius: Dp = 22.dp,
@@ -984,6 +1065,8 @@ fun MagicOsVerticalPillSlider(
         Modifier
     }
 
+    val effectiveFillColor = activeFillOverride ?: colors.activeFill
+
     Box(
         modifier = modifier
             .width(width)
@@ -1000,8 +1083,18 @@ fun MagicOsVerticalPillSlider(
                     .fillMaxWidth()
                     .height(fillHeightDp)
                     .align(Alignment.BottomCenter)
-                    .background(colors.activeFill)
-            )
+                    .background(effectiveFillColor)
+            ) {
+                if (colors.activeTopHighlight != null && activeFillOverride == null && fillHeightDp >= 6.dp) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .align(Alignment.TopCenter)
+                            .background(colors.activeTopHighlight.copy(alpha = 0.75f))
+                    )
+                }
+            }
         }
 
         if (iconAlpha > 0.01f) {
