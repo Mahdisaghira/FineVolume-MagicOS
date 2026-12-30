@@ -1,7 +1,9 @@
 package dev.finevolume.app.ui.settings
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +28,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.finevolume.app.caption.GeminiCaptionClient
 import dev.finevolume.app.data.AppSettings
+import dev.finevolume.app.data.AppThemeStyle
+import dev.finevolume.app.ui.theme.NordicAuroraPalette
 import dev.finevolume.app.data.CaptionAudioSource
 import dev.finevolume.app.data.CaptionFontSize
 import dev.finevolume.app.data.CaptionOutputMode
@@ -83,33 +87,60 @@ fun LiveCaptionSettingsCard(
     var testMessage by remember { mutableStateOf<String?>(null) }
     var savedBannerVisible by remember { mutableStateOf(false) }
 
+    val isNordic = settings.themeStyle == AppThemeStyle.NORDIC_AURORA
+    val isDark = isSystemInDarkTheme()
+    val glacierBg = if (isDark) NordicAuroraPalette.GlacierBgDark else NordicAuroraPalette.GlacierBgLight
+    val glacierFg = if (isDark) NordicAuroraPalette.GlacierFgDark else NordicAuroraPalette.GlacierFgLight
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-        shape = RoundedCornerShape(24.dp)
+        border = if (isNordic) {
+            BorderStroke(1.dp, if (isDark) NordicAuroraPalette.DarkBorder else NordicAuroraPalette.LightBorder)
+        } else null,
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isNordic) 0.dp else 2.dp),
+        shape = RoundedCornerShape(if (isNordic) 18.dp else 24.dp)
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Rounded.ClosedCaption,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
+                if (isNordic) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(glacierBg)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ClosedCaption,
+                            contentDescription = null,
+                            tint = glacierFg,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.ClosedCaption,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
                 Text(
                     text = "Live Caption & Translation (CC)",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = if (isNordic) glacierFg else MaterialTheme.colorScheme.onSurface
                 )
             }
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Real-time audio transcription and translation powered by the Gemini REST API.",
+                text = "Real-time audio transcription and translation powered by the Gemini Live API.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
