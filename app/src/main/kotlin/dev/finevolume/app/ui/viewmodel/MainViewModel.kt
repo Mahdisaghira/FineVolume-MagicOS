@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.finevolume.app.backend.BackendSelector
 import dev.finevolume.app.data.AppSettings
+import dev.finevolume.app.data.AppThemeStyle
 import dev.finevolume.app.data.CaptionAudioSource
 import dev.finevolume.app.data.CaptionFontSize
 import dev.finevolume.app.data.CaptionOutputMode
@@ -43,6 +44,12 @@ class MainViewModel @Inject constructor(
     fun updateIsEnabled(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.updateIsEnabled(enabled)
+        }
+    }
+
+    fun updateThemeStyle(style: AppThemeStyle) {
+        viewModelScope.launch {
+            settingsRepository.updateThemeStyle(style)
         }
     }
 
