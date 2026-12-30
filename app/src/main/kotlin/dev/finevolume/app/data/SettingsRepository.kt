@@ -19,6 +19,7 @@ class SettingsRepository @Inject constructor(
     private val HAPTIC_LVL = intPreferencesKey("haptic_level")
     private val ACCEL_MODE = stringPreferencesKey("accel_mode")
     private val IS_ENABLED = booleanPreferencesKey("is_finevolume_enabled")
+    private val THEME_STYLE = stringPreferencesKey("app_theme_style")
 
     private val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
     private val CAPTION_OUTPUT_MODE = stringPreferencesKey("caption_output_mode")
@@ -46,6 +47,9 @@ class SettingsRepository @Inject constructor(
                 AccelerationMode.valueOf(prefs[ACCEL_MODE] ?: "EXPONENTIAL")
             }.getOrDefault(AccelerationMode.EXPONENTIAL),
             isEnabled = prefs[IS_ENABLED] ?: true,
+            themeStyle = runCatching {
+                AppThemeStyle.valueOf(prefs[THEME_STYLE] ?: AppThemeStyle.MAGIC_OS.name)
+            }.getOrDefault(AppThemeStyle.MAGIC_OS),
             geminiApiKey = prefs[GEMINI_API_KEY] ?: "",
             captionOutputMode = runCatching {
                 CaptionOutputMode.valueOf(prefs[CAPTION_OUTPUT_MODE] ?: "PERSIAN")
@@ -79,6 +83,9 @@ class SettingsRepository @Inject constructor(
 
     suspend fun updateIsEnabled(enabled: Boolean) {
         dataStore.edit { it[IS_ENABLED] = enabled }
+    }
+    suspend fun updateThemeStyle(style: AppThemeStyle) {
+        dataStore.edit { it[THEME_STYLE] = style.name }
     }
     suspend fun updateMediaResolution(res: Int) {
         dataStore.edit { it[MEDIA_RES] = res }
