@@ -7,12 +7,13 @@ import dev.finevolume.app.domain.model.VolumeCapabilities
 import dev.finevolume.app.domain.model.VolumeState
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.roundToInt
 
 /**
  * Volume backend using standard AudioManager APIs.
  *
  * Always available. Effective resolution = getStreamMaxVolume(stream).
- * Typically 15–25 on stock Android; up to 150 on Samsung with Sound Assistant.
+ * Typically 15-25 on stock Android; up to 150 on Samsung with Sound Assistant.
  *
  * Does NOT apply any software gain. Audio path is not modified.
  */
@@ -39,10 +40,10 @@ class NativeVolumeBackend @Inject constructor(
     override suspend fun setPosition(stream: AudioStream, position: Float): Result<Unit> {
         return runCatching {
             val max = audioManager.getStreamMaxVolume(stream.androidStream)
+            if (max <= 0) return@runCatching
             val index = (position.coerceIn(0f, 1f) * max)
-                .toInt()
+               .roundToInt() 
                 .coerceIn(0, max)
-            // FLAG_SHOW_UI allows the OEM volume panel to pop up
             audioManager.setStreamVolume(stream.androidStream, index, 0)
         }
     }
@@ -52,9 +53,9 @@ class NativeVolumeBackend @Inject constructor(
         return VolumeCapabilities(
             effectiveResolution = max,
             supportsSubStepGain = false,
-            isBitPerfect = false,  // Android always mixes; no exclusive output mode
+            isBitPerfect = false, 
             backendType = BackendType.NATIVE,
-            limitedReason = "Native Android volume provides $max steps (0–$max). " +
+            limitedReason = "Native Android volume provides $max steps (0-$max). " +
                 "Install Shizuku for sub-step precision.",
         )
     }
