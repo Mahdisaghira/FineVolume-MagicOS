@@ -267,7 +267,6 @@ class VolumeOverlayController @Inject constructor(
 
                 setContent {
                     MagicOsVolumeTheme {
-                        val settings = settingsRepository.cachedSettings
                         MagicOsCollapsedOverlay(
                             volumeFlow = _volumeLevel,
                             streamTypeFlow = _activeStreamType,
@@ -276,8 +275,7 @@ class VolumeOverlayController @Inject constructor(
                             onVolumeChange = { v -> handleCollapsedSliderChange(v) },
                             onExpandClick = { expandDialog() },
                             onRequestDismiss = { requestCollapsedDismiss() },
-                            resolution = settings.mediaResolution,
-                            hapticLevel = settings.hapticLevel,
+                            settingsRepository = settingsRepository,
                             hapticFeedbackManager = hapticFeedbackManager
                         )
                     }
