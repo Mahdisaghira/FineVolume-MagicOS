@@ -46,8 +46,10 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import dev.finevolume.app.data.AppThemeStyle
 import dev.finevolume.app.data.CaptionOutputMode
 import dev.finevolume.app.data.SettingsRepository
+import dev.finevolume.app.ui.theme.NordicAuroraPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -183,6 +185,7 @@ private fun LiveCaptionFloatingCard(
 
     val configNight = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     val isDark = configNight || isSystemInDarkTheme()
+    val isNordic = settings.themeStyle == AppThemeStyle.NORDIC_AURORA
 
     // Auto-clear stale lines and gently fade if no new text arrives for 6 seconds
     var isQuietFade by remember { mutableStateOf(false) }
@@ -200,17 +203,48 @@ private fun LiveCaptionFloatingCard(
         label = "caption_silence_fade"
     )
 
-    val cardBg = if (isDark) Color(0xEB18191D) else Color(0xF0F5F7FA)
-    val cardBorder = if (isDark) Color(0x26FFFFFF) else Color(0x22000000)
-    val textPrimary = if (isDark) Color(0xFFF5F5F7) else Color(0xFF1C1C1E)
-    val textMuted = if (isDark) Color(0x99F5F5F7) else Color(0x991C1C1E)
+    val cardBg = if (isNordic) {
+        if (isDark) NordicAuroraPalette.DarkCaptionSurface else NordicAuroraPalette.LightCaptionSurface
+    } else {
+        if (isDark) Color(0xEB18191D) else Color(0xF0F5F7FA)
+    }
+    val cardBorder = if (isNordic) {
+        if (isDark) NordicAuroraPalette.DarkBorder else NordicAuroraPalette.LightBorder
+    } else {
+        if (isDark) Color(0x26FFFFFF) else Color(0x22000000)
+    }
+    val textPrimary = if (isNordic) {
+        if (isDark) NordicAuroraPalette.DarkTextPrimary else NordicAuroraPalette.LightTextPrimary
+    } else {
+        if (isDark) Color(0xFFF5F5F7) else Color(0xFF1C1C1E)
+    }
+    val textMuted = if (isNordic) {
+        if (isDark) NordicAuroraPalette.DarkTextSecondary else NordicAuroraPalette.LightTextSecondary
+    } else {
+        if (isDark) Color(0x99F5F5F7) else Color(0x991C1C1E)
+    }
+    val closeBtnBg = if (isNordic) {
+        if (isDark) Color(0xFF1C2A30) else NordicAuroraPalette.LightTrackInactive
+    } else {
+        if (isDark) Color(0x1FFFFFFF) else Color(0x14000000)
+    }
 
-    val dotColor = when (status) {
-        CaptionStatus.LISTENING -> Color(0xFF007DFF)
-        CaptionStatus.TRANSLATING -> Color(0xFF34C759)
-        CaptionStatus.RECONNECTING -> Color(0xFFFF9F0A)
-        CaptionStatus.ERROR -> Color(0xFFFF3B30)
-        CaptionStatus.IDLE -> textMuted
+    val dotColor = if (isNordic) {
+        when (status) {
+            CaptionStatus.LISTENING -> NordicAuroraPalette.EmeraldLuminous
+            CaptionStatus.TRANSLATING -> NordicAuroraPalette.EmeraldLuminous
+            CaptionStatus.RECONNECTING -> if (isDark) NordicAuroraPalette.GlacierFgDark else NordicAuroraPalette.GlacierFgLight
+            CaptionStatus.ERROR -> Color(0xFFFF453A)
+            CaptionStatus.IDLE -> textMuted
+        }
+    } else {
+        when (status) {
+            CaptionStatus.LISTENING -> Color(0xFF007DFF)
+            CaptionStatus.TRANSLATING -> Color(0xFF34C759)
+            CaptionStatus.RECONNECTING -> Color(0xFFFF9F0A)
+            CaptionStatus.ERROR -> Color(0xFFFF3B30)
+            CaptionStatus.IDLE -> textMuted
+        }
     }
 
     val fontSp = settings.captionFontSize.spValue
@@ -275,7 +309,7 @@ private fun LiveCaptionFloatingCard(
                     modifier = Modifier
                         .size(20.dp)
                         .clip(CircleShape)
-                        .background(if (isDark) Color(0x1FFFFFFF) else Color(0x14000000))
+                        .background(closeBtnBg)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
