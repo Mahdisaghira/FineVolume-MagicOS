@@ -4,6 +4,11 @@ enum class AccelerationMode {
     LINEAR, EXPONENTIAL, ADAPTIVE
 }
 
+enum class AppThemeStyle {
+    MAGIC_OS, NORDIC_AURORA
+}
+
+
 enum class CaptionOutputMode {
     ORIGINAL, PERSIAN, ENGLISH
 }
@@ -25,6 +30,7 @@ data class AppSettings(
     val accelerationMode: AccelerationMode = AccelerationMode.EXPONENTIAL,
     val shizukuEnabled: Boolean = true,
     val isEnabled: Boolean = true,
+    val themeStyle: AppThemeStyle = AppThemeStyle.MAGIC_OS,
     val geminiApiKey: String = "",
     val captionOutputMode: CaptionOutputMode = CaptionOutputMode.PERSIAN,
     val captionAudioSource: CaptionAudioSource = CaptionAudioSource.INTERNAL_MEDIA,
