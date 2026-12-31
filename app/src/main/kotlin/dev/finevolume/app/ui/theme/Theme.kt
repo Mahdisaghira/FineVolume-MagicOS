@@ -27,18 +27,18 @@ object NordicAuroraPalette {
     val LightSurfaceVariant = Color(0xFFE6F0EE)
     val LightOverlaySurface = Color(0xF2F2F7F6)
     val LightCaptionSurface = Color(0xF0F2F7F6)
-    val LightBorder = Color(0x33059669)
+    val LightBorder = Color(0x3310756F)
     val LightTrackInactive = Color(0xFFDCE7E5)
     val LightTextPrimary = Color(0xFF0F1F1D)
     val LightTextSecondary = Color(0xFF4A6561)
     val LightDotInactive = Color(0xFFA7C4BE)
 
-    // Aurora Emerald Accents
-    val EmeraldPrimary = Color(0xFF059669)
-    val EmeraldLuminous = Color(0xFF34D399)
-    val EmeraldMist = Color(0xFF7EE8C8)
-    val EmeraldDarkContainer = Color(0xFF0C2E24)
-    val EmeraldLightContainer = Color(0xFFD1FAE5)
+    // Aurora Teal-Emerald Accents (anchored to #10756F)
+    val EmeraldPrimary = Color(0xFF10756F)
+    val EmeraldLuminous = Color(0xFF22A69E)
+    val EmeraldMist = Color(0xFF7AD8D1)
+    val EmeraldDarkContainer = Color(0xFF0B2B29)
+    val EmeraldLightContainer = Color(0xFFCFF0ED)
 
     // Harmonic Category Accents
     // Glacier Blue -> Live Caption (CC)
